@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import ExitStack
 import json
+import threading
 import time
 from uuid import uuid4
 
@@ -80,6 +81,18 @@ def settings(tmp_path, **overrides):
 def auth(websocket, ticket):
     websocket.send_json({"type": "authenticate", "ticket": ticket})
     return websocket.receive_json()
+
+
+def wait_for_confirmed_cleanup(client, engine):
+    deadline = time.monotonic() + 2
+    while True:
+        response = client.get("/health")
+        assert response.status_code == 200
+        health = response.json()
+        if engine.closed and health["activeSessions"] == health["cleanupPending"] == 0:
+            return
+        assert time.monotonic() < deadline, (engine.closed, health)
+        time.sleep(0.005)
 
 
 def test_real_websocket_flow_rewrites_initialize_routes_versioned_diagnostics_and_cleans_up(tmp_path):
@@ -165,8 +178,58 @@ def test_account_admission_is_reserved_before_spawn_and_released_on_disconnect(t
             with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as websocket:
                 assert auth(websocket, second) == {"type": "unavailable", "reason": "capacity"}
             assert len(app.state.runtime.engines) == 1
+            # TestClient context exit cancels its ASGI scope. Observe the real
+            # disconnect cleanup before exiting that scope or opening a new one.
+            first.close(code=1000)
+            wait_for_confirmed_cleanup(client, app.state.runtime.engines[0])
         with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as websocket:
             assert auth(websocket, second)["type"] == "ready"
+            websocket.close(code=1000)
+            wait_for_confirmed_cleanup(client, app.state.runtime.engines[1])
+
+
+def test_disconnect_keeps_capacity_until_engine_close_is_confirmed(tmp_path):
+    class ClosingEngine(FakeEngine):
+        def __init__(self):
+            super().__init__()
+            self.close_started = threading.Event()
+            self.allow_close = asyncio.Event()
+
+        async def close(self):
+            self.close_started.set()
+            await self.allow_close.wait()
+            return await super().close()
+
+    class ClosingRuntime(FakeRuntime):
+        async def start(self, *_):
+            engine = ClosingEngine()
+            self.engines.append(engine)
+            return engine
+
+    app = create_app(settings(tmp_path, max_account_sessions=1), runtime_factory=ClosingRuntime, wall_clock=lambda: NOW)
+    second = token()
+    with TestClient(app) as client:
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as first:
+            assert auth(first, token())["type"] == "ready"
+            engine = app.state.runtime.engines[0]
+            first.close(code=1000)
+            try:
+                assert engine.close_started.wait(timeout=2)
+                assert engine.closed is False
+                health = client.get("/health").json()
+                assert health["activeSessions"] == 1 and health["cleanupPending"] == 0
+                with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as rejected:
+                    assert auth(rejected, second) == {"type": "unavailable", "reason": "capacity"}
+                assert len(app.state.runtime.engines) == 1
+            finally:
+                client.portal.call(engine.allow_close.set)
+            wait_for_confirmed_cleanup(client, engine)
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as accepted:
+            assert auth(accepted, second)["type"] == "ready"
+            engine = app.state.runtime.engines[1]
+            client.portal.call(engine.allow_close.set)
+            accepted.close(code=1000)
+            wait_for_confirmed_cleanup(client, engine)
 
 
 def test_lease_expiry_uses_signed_issue_time_not_connection_time_and_is_enforced(tmp_path):
