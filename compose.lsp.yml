@@ -1,0 +1,47 @@
+# Dedicated LSP VM only. Never merge this into SSO/Contest/judge Compose stacks.
+name: zoj-lsp
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile.lsp
+      args:
+        DOCKER_CLI_IMAGE: ${LSP_DOCKER_CLI_IMAGE:?Pin the reviewed Docker CLI image by digest}
+        LSP_GATEWAY_BASE_IMAGE: ${LSP_GATEWAY_BASE_IMAGE:?Pin the reviewed Python base image by digest}
+    image: ${LSP_GATEWAY_IMAGE:-zoj-lsp-gateway:local}
+    env_file: ${LSP_ENV_FILE:-.lsp.env}
+    environment:
+      LSP_STATE_DIR: /data
+      LSP_MANIFEST_PATH: /etc/zoj-lsp/qualified-profiles.json
+    user: "10001:10001"
+    group_add:
+      - ${LSP_DOCKER_SOCKET_GID:?Use the dedicated VM Docker socket group}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    cpus: 2
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 128
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m,uid=10001,gid=10001,mode=0700
+    volumes:
+      - lsp-state:/data
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${LSP_PROFILE_MANIFEST:-./deploy/lsp/profiles.disabled.json}:/etc/zoj-lsp/qualified-profiles.json:ro
+    ports:
+      - "${LSP_BIND_ADDRESS:-127.0.0.1}:${LSP_HOST_PORT:-8190}:8190"
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request,json;d=json.load(urllib.request.urlopen('http://127.0.0.1:8190/health',timeout=2));assert d['status']=='ok'"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: local
+      options: {max-size: "10m", max-file: "2"}
+volumes:
+  lsp-state:

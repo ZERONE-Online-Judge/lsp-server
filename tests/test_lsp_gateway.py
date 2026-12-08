@@ -1,0 +1,324 @@
+import asyncio
+from contextlib import ExitStack
+import json
+import time
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+import pytest
+
+from zoj_judge_formats.catalog import CATALOG_DIGEST
+from zoj_lsp.main import Admission, AdmissionError, create_app
+from zoj_lsp.profiles import configuration_digest
+from zoj_lsp.replay import ReplayError, ReplayLedger
+from zoj_lsp.settings import Settings
+from zoj_lsp_auth import issue_ticket, verify_ticket
+
+ORIGIN = "https://contest.example.test"
+SECRET = "contest-lsp-only-secret-" + "x" * 32
+NOW = 1800000000
+
+
+class FakeEngine:
+    def __init__(self):
+        self.queue, self.sent, self.closed = asyncio.Queue(), [], False
+
+    async def read(self):
+        return await self.queue.get()
+
+    async def send(self, message):
+        self.sent.append(message)
+        if message.get("method") == "initialize":
+            await self.queue.put({"jsonrpc": "2.0", "id": message["id"], "result": {
+                "capabilities": {"textDocumentSync": 2, "hoverProvider": True}}})
+        elif message.get("method") == "textDocument/hover":
+            await self.queue.put({"jsonrpc": "2.0", "id": message["id"], "result": {"contents": "int"}})
+        elif message.get("method") == "textDocument/didOpen":
+            doc = message["params"]["textDocument"]
+            await self.queue.put({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {
+                "uri": doc["uri"], "version": doc["version"], "diagnostics": []}})
+
+    async def close(self):
+        self.closed = True
+        return True
+
+
+class FakeRuntime:
+    def __init__(self, settings, instance):
+        self.engines = []
+        self.verified = self.reaped = False
+
+    async def verify_profiles(self, manifest):
+        self.verified = True
+
+    async def reap_owned(self):
+        self.reaped = True
+
+    async def start(self, profile, sid, image):
+        engine = FakeEngine()
+        self.engines.append(engine)
+        return engine
+
+
+def token(*, sid=None, subject="account-a", issuer="contest", context="problem-1", profile="cpp17", now=NOW):
+    return issue_ticket(issuer=issuer, secret=SECRET, subject=subject, context=context,
+        profile_id=profile, session_id=sid or uuid4().hex, origin=ORIGIN,
+        catalog_digest=CATALOG_DIGEST, now=now)
+
+
+def settings(tmp_path, **overrides):
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"schemaVersion": 1, "catalogDigest": CATALOG_DIGEST, "profiles": {
+        "cpp17": {"qualified": True, "engine": "clangd", "image": "sha256:" + "a" * 64,
+                  "configurationDigest": configuration_digest("cpp17"), "qualificationReportSha256": "b" * 64}}}))
+    values = dict(enabled=True, issuer_keys={"contest": SECRET}, issuer_origins={"contest": ORIGIN},
+                  manifest_path=manifest, state_dir=tmp_path / "state")
+    values.update(overrides)
+    return Settings(**values)
+
+
+def auth(websocket, ticket):
+    websocket.send_json({"type": "authenticate", "ticket": ticket})
+    return websocket.receive_json()
+
+
+def test_real_websocket_flow_rewrites_initialize_routes_versioned_diagnostics_and_cleans_up(tmp_path):
+    app = create_app(settings(tmp_path), runtime_factory=FakeRuntime, wall_clock=lambda: NOW)
+    with TestClient(app) as client:
+        assert client.get("/health").json()["enabled"] is True
+        caps = client.get("/lsp/capabilities", headers={"Origin": ORIGIN})
+        assert caps.json()["profiles"] == ["cpp17"] and caps.headers["access-control-allow-origin"] == ORIGIN
+        sid = uuid4().hex
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as websocket:
+            ready = auth(websocket, token(sid=sid))
+            assert ready["type"] == "ready" and ready["sessionId"] == sid
+            assert ready["authorizationExpiresAt"] == NOW + 60
+            websocket.send_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": "file:///secret"}})
+            assert websocket.receive_json()["id"] == 1
+            websocket.send_json({"jsonrpc": "2.0", "method": "initialized"})
+            websocket.send_json({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                "textDocument": {"uri": ready["documentUri"], "version": 1, "languageId": "cpp", "text": "int main() {}"}}})
+            assert websocket.receive_json()["params"]["version"] == 1
+            websocket.send_json({"jsonrpc": "2.0", "id": 7, "method": "textDocument/hover", "params": {
+                "textDocument": {"uri": ready["documentUri"]}, "position": {"line": 0, "character": 1}}})
+            assert websocket.receive_json() == {"jsonrpc": "2.0", "id": 7, "result": {"contents": "int"}}
+        assert app.state.runtime.engines[0].closed
+        assert not app.state.admission.sessions
+        assert "file:///secret" not in json.dumps(app.state.runtime.engines[0].sent)
+
+
+@pytest.mark.parametrize("cleanup_confirmed", [True, False])
+def test_dead_analyzer_reports_service_failure_and_releases_only_confirmed_reservation(tmp_path, cleanup_confirmed):
+    from types import SimpleNamespace
+    from starlette.websockets import WebSocketDisconnect
+    from zoj_lsp.runtime import ContainerSession
+    class DeadEngine(FakeEngine):
+        def __init__(self):
+            super().__init__()
+            reader = asyncio.StreamReader();reader.feed_eof()
+            self.process = SimpleNamespace(stdout=reader)
+        async def read(self):
+            return await ContainerSession.read(self)
+        async def close(self):
+            self.closed = True
+            return cleanup_confirmed
+    class DeadRuntime(FakeRuntime):
+        async def start(self, *_):
+            engine = DeadEngine();self.engines.append(engine);return engine
+    app = create_app(settings(tmp_path, max_sessions=1), runtime_factory=DeadRuntime, wall_clock=lambda: NOW)
+    with TestClient(app) as client:
+        sid = uuid4().hex
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as websocket:
+            assert auth(websocket, token(sid=sid))["type"] == "ready"
+            assert websocket.receive_json() == {"type": "unavailable", "reason": "analysis_unavailable"}
+            with pytest.raises(WebSocketDisconnect) as failure:websocket.receive_json()
+            assert failure.value.code == 1011
+        assert app.state.runtime.engines[0].closed
+        if cleanup_confirmed:
+            assert not app.state.admission.sessions
+            assert not app.state.admission.retained_after_cleanup_failure
+        else:
+            assert set(app.state.admission.sessions) == {sid}
+            assert app.state.admission.retained_after_cleanup_failure == {sid}
+            with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as websocket:
+                assert auth(websocket, token())["reason"] == "capacity"
+            assert len(app.state.runtime.engines) == 1
+
+
+def test_replay_is_rejected_after_disconnect_without_allocating_a_second_engine(tmp_path):
+    app = create_app(settings(tmp_path), runtime_factory=FakeRuntime, wall_clock=lambda: NOW)
+    signed = token()
+    with TestClient(app) as client:
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as websocket:
+            assert auth(websocket, signed)["type"] == "ready"
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as websocket:
+            assert auth(websocket, signed) == {"type": "unavailable", "reason": "ticket_reused"}
+        assert len(app.state.runtime.engines) == 1
+
+
+def test_account_admission_is_reserved_before_spawn_and_released_on_disconnect(tmp_path):
+    app = create_app(settings(tmp_path, max_account_sessions=1), runtime_factory=FakeRuntime, wall_clock=lambda: NOW)
+    second = token()
+    with TestClient(app) as client:
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as first:
+            assert auth(first, token())["type"] == "ready"
+            with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as websocket:
+                assert auth(websocket, second) == {"type": "unavailable", "reason": "capacity"}
+            assert len(app.state.runtime.engines) == 1
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as websocket:
+            assert auth(websocket, second)["type"] == "ready"
+
+
+def test_lease_expiry_uses_signed_issue_time_not_connection_time_and_is_enforced(tmp_path):
+    clock = [NOW + 20]
+    app = create_app(settings(tmp_path), runtime_factory=FakeRuntime, wall_clock=lambda: clock[0])
+    with TestClient(app) as client:
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as websocket:
+            ready = auth(websocket, token(now=NOW))
+            assert ready["authorizationLeaseSeconds"] == 40 and ready["authorizationExpiresAt"] == NOW + 60
+            clock[0] = NOW + 60
+            assert websocket.receive_json() == {"type": "unavailable", "reason": "authorization_expired"}
+        assert app.state.runtime.engines[0].closed and not app.state.admission.sessions
+
+
+def test_allowed_future_clock_skew_cannot_extend_authorization_beyond_sixty_seconds(tmp_path):
+    clock = [NOW]
+    sid = uuid4().hex
+    app = create_app(settings(tmp_path), runtime_factory=FakeRuntime, wall_clock=lambda: clock[0])
+    with TestClient(app) as client:
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as websocket:
+            ready = auth(websocket, token(sid=sid, now=NOW + 5))
+            assert ready["authorizationExpiresAt"] == NOW + 60 and ready["authorizationLeaseSeconds"] == 60
+            clock[0] += 30
+            websocket.send_json({"type": "renew", "ticket": token(sid=sid, now=clock[0] + 5)})
+            renewed = websocket.receive_json()
+            assert renewed["authorizationExpiresAt"] == clock[0] + 60
+
+
+def test_renewal_keeps_process_and_document_identity_but_cannot_change_principal(tmp_path):
+    clock = [NOW]
+    sid = uuid4().hex
+    app = create_app(settings(tmp_path), runtime_factory=FakeRuntime, wall_clock=lambda: clock[0])
+    with TestClient(app) as client:
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as websocket:
+            auth(websocket, token(sid=sid))
+            clock[0] = NOW + 30
+            websocket.send_json({"type": "renew", "ticket": token(sid=sid, now=clock[0])})
+            renewed = websocket.receive_json()
+            assert renewed["type"] == "renewed" and renewed["authorizationExpiresAt"] == NOW + 90
+            assert len(app.state.runtime.engines) == 1
+            websocket.send_json({"type": "renew", "ticket": token(sid=sid, subject="account-b", now=clock[0])})
+            assert websocket.receive_json()["reason"] == "authorization_mismatch"
+
+
+def test_renewal_does_not_keep_an_idle_editor_allocated(tmp_path):
+    mono = [1000.0]
+    app = create_app(settings(tmp_path), runtime_factory=FakeRuntime, wall_clock=lambda: NOW,
+                     monotonic_clock=lambda: mono[0])
+    with TestClient(app) as client:
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as websocket:
+            auth(websocket, token())
+            mono[0] += 121
+            assert websocket.receive_json()["reason"] == "idle"
+
+
+def test_replay_cache_fails_closed_and_only_prunes_expired_entries(tmp_path):
+    async def run():
+        cfg = settings(tmp_path, max_replay_entries=8)
+        admission = Admission(cfg)
+        admission.ledger = ReplayLedger(tmp_path / "nonce-ledger.sqlite3", 8)
+        for _ in range(8):
+            claims = verify_ticket(token(), {"contest": SECRET}, origin=ORIGIN, now=NOW)
+            lease = await admission.take(claims, NOW)
+            await admission.release(lease)
+        claims = verify_ticket(token(), {"contest": SECRET}, origin=ORIGIN, now=NOW)
+        with pytest.raises(AdmissionError, match="capacity"):
+            await admission.take(claims, NOW)
+        fresh = verify_ticket(token(now=NOW + 36), {"contest": SECRET}, origin=ORIGIN, now=NOW + 36)
+        await admission.take(fresh, NOW + 36)
+        admission.ledger.close()
+    asyncio.run(run())
+
+
+def test_failed_cleanup_keeps_memory_and_account_reservation(tmp_path):
+    async def run():
+        admission = Admission(settings(tmp_path))
+        admission.ledger = ReplayLedger(tmp_path / "nonce-ledger.sqlite3", 8)
+        claims = verify_ticket(token(), {"contest": SECRET}, origin=ORIGIN, now=NOW)
+        lease = await admission.take(claims, NOW)
+        await admission.release(lease, clean=False)
+        assert len(admission.sessions) == 1 and admission.retained_after_cleanup_failure == {claims.session_id}
+        admission.ledger.close()
+    asyncio.run(run())
+
+
+def test_unqualified_profiles_never_start_an_engine_and_url_tickets_are_not_accepted(tmp_path):
+    app = create_app(settings(tmp_path), runtime_factory=FakeRuntime, wall_clock=lambda: NOW)
+    with TestClient(app) as client:
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as websocket:
+            assert auth(websocket, token(profile="java21"))["reason"] == "profile_unavailable"
+        for path, headers in [("/lsp/ws?ticket=secret", {"Origin": ORIGIN}), ("/lsp/ws", {"Origin": "https://evil.example"})]:
+            with pytest.raises(Exception):
+                with client.websocket_connect(path, headers=headers):
+                    pytest.fail("Untrusted handshake was accepted")
+        assert not app.state.runtime.engines
+
+
+def test_state_volume_lock_refuses_multiple_gateway_processes(tmp_path):
+    cfg = Settings(enabled=False, state_dir=tmp_path)
+    with TestClient(create_app(cfg, runtime_factory=FakeRuntime)):
+        with pytest.raises(RuntimeError, match="Only one LSP"):
+            with TestClient(create_app(cfg, runtime_factory=FakeRuntime)):
+                pass
+
+
+def test_disabled_gateway_does_not_inspect_or_start_containers(tmp_path):
+    with TestClient(create_app(Settings(state_dir=tmp_path), runtime_factory=FakeRuntime)) as client:
+        assert client.get("/lsp/capabilities").json()["profiles"] == []
+        assert client.get("/health").json()["enabled"] is False
+
+
+def test_unauthenticated_connection_slots_are_bounded_before_first_frame(tmp_path):
+    app = create_app(settings(tmp_path, max_pending_auth=2), runtime_factory=FakeRuntime, wall_clock=lambda: NOW)
+    with TestClient(app) as client:
+        with ExitStack() as held:
+            held.enter_context(client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}))
+            held.enter_context(client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}))
+            with pytest.raises(Exception):
+                with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}):
+                    pytest.fail("Unbounded unauthenticated connection was accepted")
+            assert not app.state.runtime.engines
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as websocket:
+            assert auth(websocket, token())["type"] == "ready"
+
+
+@pytest.mark.parametrize("origin", ["https://CONTEST.example.test", "https://contest.example.test:443",
+    "https://contest.example.test/", "https://contest.example.test:65536", "https://contest.example.test:0"])
+def test_noncanonical_or_invalid_origins_fail_configuration(tmp_path, origin):
+    with pytest.raises(ValueError):
+        settings(tmp_path, issuer_origins={"contest": origin})
+
+
+def test_consumed_ticket_stays_consumed_after_gateway_restart(tmp_path):
+    cfg = settings(tmp_path)
+    signed = token()
+    for first in (True, False):
+        app = create_app(cfg, runtime_factory=FakeRuntime, wall_clock=lambda: NOW)
+        with TestClient(app) as client:
+            with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as websocket:
+                reply = auth(websocket, signed)
+                assert reply["type"] == ("ready" if first else "unavailable")
+                if not first:
+                    assert reply["reason"] == "ticket_reused" and not app.state.runtime.engines
+
+
+def test_nonce_persistence_failure_cannot_grant_or_start_a_language_process(tmp_path):
+    class FailedLedger:
+        def consume(self, *args):
+            raise ReplayError("persistence_unavailable")
+    app = create_app(settings(tmp_path), runtime_factory=FakeRuntime, wall_clock=lambda: NOW)
+    with TestClient(app) as client:
+        app.state.admission.ledger = FailedLedger()
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as websocket:
+            assert auth(websocket, token()) == {"type": "unavailable", "reason": "persistence_unavailable"}
+        assert not app.state.runtime.engines and not app.state.admission.sessions

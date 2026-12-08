@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "catalogDigest": "f9b6de58b8caffa279232ab5c5f485f193a40a188fbd73a7c9112a072991d7af",
+  "platform": "linux-x86_64",
+  "engines": {
+    "clangd": {
+      "version": "23.1.0",
+      "url": "https://github.com/clangd/clangd/releases/download/23.1.0/clangd-linux-23.1.0.zip",
+      "algorithm": "sha256",
+      "checksum": "e53b1a96196095faedb7642cf64964f7fb9ad4a0c1f00dd2c172a3d9dcbafdfd",
+      "archive": "zip",
+      "prefix": "clangd_23.1.0/",
+      "destination": ".",
+      "executable": "bin/clangd",
+      "source": "https://github.com/clangd/clangd/releases/tag/23.1.0"
+    },
+    "pyright": {
+      "version": "1.1.414",
+      "url": "https://registry.npmjs.org/pyright/-/pyright-1.1.414.tgz",
+      "algorithm": "sha512",
+      "checksum": "14f6596f9d637a90d7e1e3fb4c460378d16d984dd683092411c269bc7dff426512b23d04032dcb5eefb10784ff1560de8edb179427c5affadb5858f0bb0b97c3",
+      "archive": "tar",
+      "prefix": "package/",
+      "destination": "pyright",
+      "source": "https://github.com/microsoft/pyright/releases/tag/1.1.414"
+    }
+  }
+}

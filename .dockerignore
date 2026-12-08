@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+.lsp.env
+data/
+artifacts/
+*.sqlite*
+**/__pycache__/
+.pytest_cache/
+.venv/
+*.key
+*.pem
+*.cookie
+*.private.*
