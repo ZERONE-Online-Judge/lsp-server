@@ -155,15 +155,23 @@ def test_cleanup_only_removes_the_exact_persistent_instance_owned_container():
     async def run():
         runtime = DockerRuntime(Settings(), "d" * 32)
         calls = []
+        present = [True]
         item = {"Id": "a" * 64, "Name": "/zoj-lsp-owned", "Config": {"Labels": {
             LABEL_INSTANCE: "d" * 32, LABEL_MANAGED: "v1"}}}
         async def command(*args, **kwargs):
             calls.append(args)
-            return json.dumps([item]).encode() if args[0] == "inspect" else b""
+            if args[0] == "inspect":
+                return json.dumps([item]).encode() if present[0] else None
+            if args[0] == "rm":
+                present[0] = False
+            return b""
         runtime.command = command
         await runtime.remove_owned("zoj-lsp-owned")
-        assert calls[-1] == ("rm", "--force", "a" * 64)
+        assert [call for call in calls if call[0] == "rm"] == [("rm", "--force", "a" * 64)]
+        assert ("ps", "-aq", "--filter", "id=" + "a" * 64) in calls
+        assert ("ps", "-aq", "--filter", "name=^/zoj-lsp-owned$") in calls
         calls.clear()
+        present[0] = True
         item["Config"]["Labels"][LABEL_INSTANCE] = "another-instance"
         with pytest.raises(RuntimeUnavailable):
             await runtime.remove_owned("zoj-lsp-owned")

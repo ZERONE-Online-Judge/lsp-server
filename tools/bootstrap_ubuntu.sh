@@ -9,6 +9,8 @@ fi
 runsc_file=$1
 deploy_user=$2
 enable_sudo=${3:-}
+tools_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
+companions_dir=${RUNSC_COMPANION_DIR:-$(dirname -- "$runsc_file")/gvisor-bin}
 [[ -z "$enable_sudo" || "$enable_sudo" == --enable-deploy-sudo ]]
 [[ "$deploy_user" =~ ^[a-z_][a-z0-9_-]*$ ]]
 id "$deploy_user" >/dev/null
@@ -28,6 +30,10 @@ fi
 expected_runsc=2eb94b58769293ce5041beecf4cbc14b173604371bfaac7cb3f3a84a28e44248
 printf '%s  %s\n' "$expected_runsc" "$runsc_file" | sha256sum --check --status
 [[ ! -e /usr/local/bin/runsc ]]
+[[ ! -e /usr/local/bin/gvisor-bin && ! -L /usr/local/bin/gvisor-bin ]]
+# --version alone does not prove the executable's required sidecars exist.
+# Validate the entire supplied bundle before apt or service changes.
+python3 "$tools_dir/runtime_files.py" --check-source "$runsc_file" "$companions_dir"
 
 printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
 chmod 755 /usr/sbin/policy-rc.d
@@ -37,9 +43,9 @@ apt-get install -y --no-install-recommends --no-remove \
   docker.io=29.1.3-0ubuntu3~24.04.2 \
   docker-compose-v2=2.40.3+ds1-0ubuntu1~24.04.1 \
   docker-buildx=0.30.1-0ubuntu1~24.04.1 \
-  qemu-guest-agent ca-certificates
+  qemu-guest-agent ca-certificates python3-venv
 
-install -o root -g root -m 0755 "$runsc_file" /usr/local/bin/runsc
+python3 "$tools_dir/runtime_files.py" --install-source "$runsc_file" "$companions_dir"
 printf '%s  %s\n' "$expected_runsc" /usr/local/bin/runsc | sha256sum --check --status
 /usr/local/bin/runsc --version | grep -F 'release-20260921.0' >/dev/null
 install -d -o root -g root -m 0755 /etc/docker

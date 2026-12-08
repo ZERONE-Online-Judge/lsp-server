@@ -2,6 +2,15 @@
 import json
 from pathlib import Path
 import subprocess
+import importlib.util
+
+
+def runtime_files():
+    path = Path(__file__).with_name('runtime_files.py')
+    spec = importlib.util.spec_from_file_location('lsp_runtime_files', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.verify()
 
 
 class Unavailable(RuntimeError):
@@ -19,10 +28,12 @@ def query(args):
     return result.stdout.decode('utf-8').strip()
 
 
-def inspect(run=query, *, cgroup_v2=None):
+def inspect(run=query, *, cgroup_v2=None, verify_files=runtime_files):
     if cgroup_v2 is None:
         cgroup_v2 = Path('/sys/fs/cgroup/cgroup.controllers').is_file()
     checks = {'cgroup_v2': bool(cgroup_v2)}
+    fullset = verify_files()
+    checks['runsc_complete_files'] = fullset.get('passed') is True and fullset.get('files_verified') == 6
     info = None
     try:
         info = json.loads(run(['docker', 'info', '--format', '{{json .}}']))

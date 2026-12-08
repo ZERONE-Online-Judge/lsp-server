@@ -3,6 +3,7 @@ import asyncio
 from contextlib import suppress
 import json
 import re
+from time import monotonic
 from uuid import uuid4
 
 from zoj_judge_formats.catalog import CATALOG_DIGEST
@@ -131,12 +132,37 @@ class DockerRuntime:
         try:
             await self.command("rm", "--force", container_id)
         except RuntimeUnavailable:
-            # --rm can win after the owned inspect. Only successful, exact
-            # absence checks may release quota; a dead daemon or reused name
-            # remains unconfirmed. Never remove a replacement container.
-            if (await self.inspect(container_id) is not None
-                    or await self.inspect(container_name) is not None):
+            # --rm may already be removing this exact, previously verified
+            # container. Wait only for positive absence, never another rm.
+            try:
+                await asyncio.wait_for(self._confirm_removed(container_id, container_name, wait=True), 1.0)
+            except asyncio.TimeoutError as error:
+                raise RuntimeUnavailable("Container cleanup could not be confirmed") from error
+            return
+        await self._confirm_removed(container_id, container_name, wait=False)
+
+    async def _confirm_removed(self, container_id, container_name, *, wait):
+        deadline = monotonic() + (1.0 if wait else 0.0)
+        while True:
+            remaining = False
+            for lookup in (container_id, container_name):
+                item = await self.inspect(lookup)
+                if item is None:
+                    continue
+                labels = item.get("Config", {}).get("Labels") or {}
+                metadata_name = item.get("Name")
+                if (item.get("Id") != container_id or not isinstance(metadata_name, str)
+                        or metadata_name.removeprefix("/") != container_name
+                        or labels.get(LABEL_INSTANCE) != self.instance_id
+                        or labels.get(LABEL_MANAGED) != "v1"):
+                    raise RuntimeUnavailable("Container cleanup ownership mismatch")
+                remaining = True
+            if not remaining:
+                return
+            delay = deadline - monotonic()
+            if delay <= 0:
                 raise RuntimeUnavailable("Container cleanup could not be confirmed")
+            await asyncio.sleep(min(0.05, delay))
 
     async def reap_owned(self):
         raw = await self.command("ps", "-aq", "--no-trunc", "--filter", f"label={LABEL_INSTANCE}={self.instance_id}")

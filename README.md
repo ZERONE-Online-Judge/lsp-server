@@ -44,7 +44,7 @@ Compose 플러그인, Buildx, cgroup v2·systemd와 gVisor/runsc가 필요합니
 계획한 기본 자원은 8 vCPU·12GiB 메모리 이상입니다. 실제 동시 접속 한도는
 해당 서버에서 부하·격리·정리 검증을 마친 뒤 설정합니다.
 
-새 Ubuntu VM에서는 검증된 runsc 바이너리를 별도로 준비한 뒤 다음 초기 설치
+새 Ubuntu VM에서는 검증된 runsc 바이너리와 필수 보조 파일 5개를 함께 준비한 뒤 다음 초기 설치
 도구를 사용할 수 있습니다. 이 도구는 기존 Docker 설정을 덮어쓰지 않습니다.
 `--enable-deploy-sudo`는 이 전용 VM에서 배포 계정의 루트 배포·검증 실행을
 허용하는 명시적인 선택입니다. 설치 스크립트 내용을 확인한 뒤 사용합니다.
@@ -52,6 +52,14 @@ Compose 플러그인, Buildx, cgroup v2·systemd와 gVisor/runsc가 필요합니
 ```sh
 sudo bash tools/bootstrap_ubuntu.sh /path/to/verified/runsc zoj-lsp
 ```
+
+기본 보조 파일 위치는 `/path/to/verified/gvisor-bin/`이며 다른 위치는
+`RUNSC_COMPANION_DIR`로 지정합니다. `tools/runsc-files.json`에 고정된
+`gvisor_sentry`, `checkpointgofer`, `runsc-metric-server`,
+`gvisor-sentry-prewarmer`, `runsc-fd-parking`이 모두 필요합니다. 초기 설치는
+패키지 변경 전에 전체 해시를 검사하고 Root 전용 staging에서 다시 검증한
+뒤 기존 파일을 덮지 않고 게시합니다. `runsc --version`만 성공한 상태는
+완전한 런타임 설치로 인정하지 않습니다.
 
 설치와 접근 권한 설정을 끝낸 후 다음 읽기 전용 검사를 실행합니다.
 

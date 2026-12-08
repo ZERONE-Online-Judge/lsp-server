@@ -1,11 +1,13 @@
 """Stateful fake Docker responses for exact-owner cleanup races."""
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from zoj_lsp.runtime import DockerRuntime, LABEL_INSTANCE, LABEL_MANAGED, RuntimeUnavailable
 from zoj_lsp.settings import Settings
+import zoj_lsp.runtime as runtime_module
 
 INSTANCE = "d" * 32
 CID = "a" * 64
@@ -116,3 +118,119 @@ def test_unrelated_type_error_is_not_misclassified_as_auto_removal():
     with pytest.raises(TypeError):
         asyncio.run(runtime.remove_owned(NAME))
     assert calls == [("inspect", NAME), ("rm", "--force", CID)]
+
+
+class RemovingDocker(FakeDocker):
+    def __init__(self, *, polls=2, replacement=False, daemon_failure=False, successful_rm=False):
+        super().__init__()
+        self.polls = polls
+        self.poll_reads = 0
+        self.replacement = replacement
+        self.daemon_failure = daemon_failure
+        self.successful_rm = successful_rm
+
+    async def command(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        if args == ("rm", "--force", CID):
+            self.removal_attempted = True
+            if self.successful_rm:
+                return b"removed"
+            raise RuntimeUnavailable("removal of container is already in progress")
+        if args[0] == "inspect":
+            if not self.removal_attempted:
+                return json.dumps([owned_item()]).encode()
+            if self.daemon_failure:
+                raise RuntimeUnavailable("daemon unreachable")
+            if args[1] == CID:
+                self.poll_reads += 1
+            if self.poll_reads <= self.polls:
+                item = owned_item()
+                item["State"] = {"Status": "dead", "Running": False, "Pid": 0, "ExitCode": 0}
+                if self.replacement and args[1] == NAME:
+                    item["Id"] = "b" * 64
+                return json.dumps([item]).encode()
+            return None
+        if args[0] == "ps":
+            return b""
+        raise AssertionError("Unexpected Docker operation")
+
+
+def fake_clock(monkeypatch):
+    state = SimpleNamespace(now=100.0, sleeps=[])
+    monkeypatch.setattr(runtime_module, "monotonic", lambda: state.now)
+    async def sleep(delay):
+        state.sleeps.append(delay)
+        state.now += delay
+    monkeypatch.setattr(runtime_module.asyncio, "sleep", sleep)
+    return state
+
+
+def test_already_removing_waits_for_real_absence_without_another_rm(monkeypatch):
+    clock = fake_clock(monkeypatch)
+    fake = RemovingDocker(polls=2)
+    run(fake)
+    assert clock.sleeps and fake.poll_reads == 3
+    assert sum(args[0] == "rm" for args, _ in fake.calls) == 1
+    assert [args[-1] for args, _ in fake.calls if args[0] == "ps"] == ["id=" + CID, "name=^/" + NAME + "$"]
+
+
+def test_dead_pid_zero_never_substitutes_for_actual_absence(monkeypatch):
+    clock = fake_clock(monkeypatch)
+    fake = RemovingDocker(polls=1000)
+    with pytest.raises(RuntimeUnavailable, match="cleanup could not be confirmed"):
+        run(fake)
+    assert 1 <= clock.now - 100.0 < 1.01
+    assert len(clock.sleeps) <= 21
+    assert sum(args[0] == "rm" for args, _ in fake.calls) == 1
+
+
+@pytest.mark.parametrize("fault", ["replacement", "daemon_failure"])
+def test_poll_fails_immediately_on_replacement_or_daemon_error(monkeypatch, fault):
+    clock = fake_clock(monkeypatch)
+    fake = RemovingDocker(**{fault: True})
+    with pytest.raises(RuntimeUnavailable):
+        run(fake)
+    assert clock.sleeps == []
+    assert sum(args[0] == "rm" for args, _ in fake.calls) == 1
+
+
+def test_successful_rm_still_requires_absence_and_does_not_enable_waiting(monkeypatch):
+    clock = fake_clock(monkeypatch)
+    fake = RemovingDocker(polls=1, successful_rm=True)
+    with pytest.raises(RuntimeUnavailable, match="cleanup could not be confirmed"):
+        run(fake)
+    assert clock.sleeps == []
+    assert sum(args[0] == "rm" for args, _ in fake.calls) == 1
+
+
+def test_cancellation_during_removal_wait_is_preserved(monkeypatch):
+    monkeypatch.setattr(runtime_module, "monotonic", lambda: 100.0)
+    async def cancelled(_):
+        raise asyncio.CancelledError
+    monkeypatch.setattr(runtime_module.asyncio, "sleep", cancelled)
+    fake = RemovingDocker(polls=2)
+    with pytest.raises(asyncio.CancelledError):
+        run(fake)
+    assert sum(args[0] == "rm" for args, _ in fake.calls) == 1
+
+
+def test_removal_deadline_also_bounds_a_stalled_metadata_read(monkeypatch):
+    original_wait_for = asyncio.wait_for
+    async def short_deadline(awaitable, timeout):
+        assert timeout == 1.0
+        return await original_wait_for(awaitable, 0.01)
+    monkeypatch.setattr(runtime_module.asyncio, "wait_for", short_deadline)
+    fake = RemovingDocker()
+    original_command = fake.command
+    cancelled = []
+    async def command(*args, **kwargs):
+        if args[0] == "inspect" and fake.removal_attempted:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.append(True)
+        return await original_command(*args, **kwargs)
+    fake.command = command
+    with pytest.raises(RuntimeUnavailable, match="cleanup could not be confirmed"):
+        run(fake)
+    assert cancelled == [True]

@@ -1,0 +1,55 @@
+{
+  "files": {
+    "checkpointgofer": {
+      "gid": 0,
+      "mode": "0o755",
+      "path": "/usr/local/bin/gvisor-bin/checkpointgofer",
+      "sha256": "e5ff121b7d2e3e85119e2fa3c2c08e7fca159f82cb89ab917595ffe51e4b41fa",
+      "size": 69041062,
+      "uid": 0
+    },
+    "gvisor-sentry-prewarmer": {
+      "gid": 0,
+      "mode": "0o755",
+      "path": "/usr/local/bin/gvisor-bin/gvisor-sentry-prewarmer",
+      "sha256": "3315d7ad7c2d3751d349e4976fa02da1da6fd7e41746c35622304e5fabe4fce0",
+      "size": 1416,
+      "uid": 0
+    },
+    "gvisor_sentry": {
+      "gid": 0,
+      "mode": "0o755",
+      "path": "/usr/local/bin/gvisor-bin/gvisor_sentry",
+      "sha256": "4405affdaf81675d50d8d4c89f07efe2687c16fa69082f0d88978cae1dfe6697",
+      "size": 51942288,
+      "uid": 0
+    },
+    "runsc": {
+      "gid": 0,
+      "mode": "0o755",
+      "path": "/usr/local/bin/runsc",
+      "sha256": "2eb94b58769293ce5041beecf4cbc14b173604371bfaac7cb3f3a84a28e44248",
+      "size": 109592422,
+      "uid": 0
+    },
+    "runsc-fd-parking": {
+      "gid": 0,
+      "mode": "0o755",
+      "path": "/usr/local/bin/gvisor-bin/runsc-fd-parking",
+      "sha256": "03af90d07ea466c10ecc3e3ba839b2a59540959dd3286aea3886917cba850c11",
+      "size": 1320,
+      "uid": 0
+    },
+    "runsc-metric-server": {
+      "gid": 0,
+      "mode": "0o755",
+      "path": "/usr/local/bin/gvisor-bin/runsc-metric-server",
+      "sha256": "6f84232bf13214c37ab6028bbc6bf41397429e6c0d1445afa6c2dafbdb89fafe",
+      "size": 53014770,
+      "uid": 0
+    }
+  },
+  "release": "release-20260921.0",
+  "runtime_set_digest": "ebdb4aa24e3fd133cd116e0647180bd12026f8d321da042ef90dd741729f6146",
+  "schema": "zoj-lsp-runsc-files/v1"
+}
