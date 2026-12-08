@@ -4,16 +4,17 @@ ZOJ Contest와 ZOJ Problems 코드 편집기의 자동 완성, 오류 진단, �
 타입 정보를 제공하는 전용 LSP 서버입니다. 플랫폼 API는 접근 권한을 확인해
 짧은 연결 티켓만 발급하고, 코드 분석은 별도 VM의 격리 컨테이너에서 처리합니다.
 
-첫 지원 범위는 C99·C11·C17·C++14·C++17·C++20·C++23과
-CPython 3.11·3.13·3.14·PyPy 3입니다. 나머지 제출 언어는 분석 지원이 준비되기
-전까지 비활성 상태입니다. 분석 연결이 없어도 코드 편집과 제출은 계속됩니다.
+공통 카탈로그의 22개 제출 옵션을 지원합니다. C/C++·Python/PyPy·Java 8/17/21/25·
+Kotlin 1.9/2.4·JavaScript·TypeScript·C#·Go·Rust를 각 제출 SDK에 연결합니다.
+이미지·기능·격리 검증을 마친 프로필만 별도 manifest로 활성화합니다.
+분석 연결이 없어도 코드 편집과 제출은 계속됩니다.
 
 ## 구성
 
 | 경로 | 내용 |
 | --- | --- |
 | `zoj_lsp/` | WebSocket 게이트웨이, 프로필, 세션 제한, 재연결·정리 |
-| `lsp_runtimes/` | clangd·Pyright 이미지 빌드와 검증 도구 |
+| `lsp_runtimes/` | 8개 분석 엔진의 이미지 빌드와 검증 도구 |
 | `zoj_lsp_auth/` | 콘테스트·문제집과 공유하는 연결 티켓 계약 |
 | `zoj_judge_formats/` | 공통 제출 언어 카탈로그 스냅샷 |
 | `packages/lsp-auth/` | 같은 인증 계약 wheel을 재현하는 빌더 |
@@ -41,7 +42,7 @@ python3 -m venv .venv
 
 Ubuntu Server 24.04 LTS를 설치한 전용 VM에서 운영합니다. Docker Engine,
 Compose 플러그인, Buildx, cgroup v2·systemd와 gVisor/runsc가 필요합니다.
-계획한 기본 자원은 8 vCPU·12GiB 메모리 이상입니다. 실제 동시 접속 한도는
+현재 전용 VM은 10 vCPU·12GiB이며 분석 세션의 메모리 예약 합계는 8GiB로 제한합니다. 실제 동시 접속 한도는
 해당 서버에서 부하·격리·정리 검증을 마친 뒤 설정합니다.
 
 새 Ubuntu VM에서는 검증된 runsc 바이너리와 필수 보조 파일 5개를 함께 준비한 뒤 다음 초기 설치
@@ -73,7 +74,7 @@ python3 tools/preflight.py
 ## 빌드와 활성화
 
 1. 검증된 제출 도구체인 이미지를 전용 Docker 엔진에 준비합니다.
-2. [분석 엔진 빌드 안내](lsp_runtimes/README.md)에 따라 clangd·Pyright 이미지를 만듭니다.
+2. [분석 엔진 빌드 안내](lsp_runtimes/README.md)에 따라 사용할 분석 엔진 이미지를 만듭니다.
 3. `deploy/lsp/gateway.env.example`을 보호된 운영 환경 파일로 복사하고,
    두 플랫폼에 서로 다른 서명 키와 정확한 Origin을 설정합니다.
 4. [운영 안내](deploy/lsp/README.md)에 따라 이미지·프로필과 실제 새 서버의

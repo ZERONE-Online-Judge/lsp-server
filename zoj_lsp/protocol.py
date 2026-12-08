@@ -5,16 +5,16 @@ import json
 import re
 import time
 
-from .profiles import server_settings
+from .profiles import server_settings, initialization_options
 
 MAX_DOCUMENT_BYTES = 1024 * 1024
 MAX_MESSAGE_BYTES = 2 * 1024 * 1024
 FEATURES = {
     "textDocument/completion", "completionItem/resolve", "textDocument/hover",
     "textDocument/signatureHelp", "textDocument/definition", "textDocument/references",
-    "textDocument/documentSymbol",
+    "textDocument/documentSymbol", "textDocument/diagnostic",
 }
-POSITION_METHODS = FEATURES - {"completionItem/resolve", "textDocument/documentSymbol"}
+POSITION_METHODS = FEATURES - {"completionItem/resolve", "textDocument/documentSymbol", "textDocument/diagnostic"}
 
 
 class ProtocolError(ValueError):
@@ -181,7 +181,7 @@ class PeerPolicy:
         self.sequence += 1
         server_id = f"zoj-{self.sequence}"
         self.pending[server_id] = Pending(request_id, method,
-            self.document.version if method in FEATURES else None, now + self.request_timeout)
+            self.document.version if method in FEATURES else None, now + (60 if method == "initialize" else 25 if method == "textDocument/diagnostic" else self.request_timeout))
         self.client_ids[key] = server_id
         return {"jsonrpc": "2.0", "id": server_id, "method": method, "params": params}
 
@@ -203,10 +203,11 @@ class PeerPolicy:
                            "general": {"positionEncodings": ["utf-16"]}, "offsetEncoding": ["utf-16"],
                            "workspace": {"configuration": True, "workspaceFolders": True, "applyEdit": False},
                            "textDocument": {"publishDiagnostics": {"versionSupport": True},
-                               "completion": {"completionItem": {"snippetSupport": True,
+                               "diagnostic": {"dynamicRegistration": False, "relatedDocumentSupport": False},
+                               "completion": {"completionItem": {"snippetSupport": False,
                                    "documentationFormat": ["markdown", "plaintext"],
-                                   "resolveSupport": {"properties": ["documentation", "detail", "additionalTextEdits"]}}}},
-                       }, "initializationOptions": server_settings(self.profile.id)}
+                                   "resolveSupport": {"properties": ["documentation", "detail", "additionalTextEdits", "textEdit", "insertText"]}}}},
+                       }, "initializationOptions": initialization_options(self.profile.id)}
             return self._request(item, method, trusted, now), None
         if method == "$/cancelRequest":
             require("id" not in item and isinstance(params, dict) and valid_id(params.get("id")))
@@ -311,6 +312,8 @@ class PeerPolicy:
                               for i in params["items"]]
                 elif method == "workspace/workspaceFolders":
                     result = [{"uri": self.root_uri, "name": "submission"}]
+                elif method == "workspace/diagnostic/refresh":
+                    return {"jsonrpc": "2.0", "method": "zoj/diagnosticsRefresh", "params": {}}, {"jsonrpc": "2.0", "id": item["id"], "result": None}
                 elif method == "window/workDoneProgress/create":
                     result = None
                 else:
@@ -348,13 +351,17 @@ class PeerPolicy:
             self.sync_kind = sync.get("change", 2) if isinstance(sync, dict) else sync
             require(self.sync_kind in (1, 2), "Language server cannot synchronize documents")
             allowed = {"completionProvider", "hoverProvider", "signatureHelpProvider", "definitionProvider",
-                       "referencesProvider", "documentSymbolProvider"}
+                       "referencesProvider", "documentSymbolProvider", "diagnosticProvider"}
             caps = {key: self._sanitize(value) for key, value in caps.items() if key in allowed}
             caps.update(positionEncoding="utf-16", textDocumentSync={"openClose": True, "change": 2})
             result = {"capabilities": caps}
             self.initialized = True
         else:
             result = self._sanitize(result)
+            if pending.method == "textDocument/diagnostic":
+                require(isinstance(result, dict) and result.get("kind") == "full"
+                        and isinstance(result.get("items"), list) and len(result["items"]) <= 500)
+                result = {"kind": "full", "items": result["items"]}
             if pending.method == "textDocument/completion":
                 values = result.get("items", []) if isinstance(result, dict) else result if isinstance(result, list) else []
                 require(len(values) <= 1000, "Too many completion results")

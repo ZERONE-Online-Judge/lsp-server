@@ -22,8 +22,8 @@ from zoj_lsp.runtime import DockerRuntime, RuntimeUnavailable
 from zoj_lsp.settings import Settings
 
 ROOT = Path(__file__).resolve().parents[1]
-PROFILES = ANALYSIS_PROFILE_IDS
-SOURCES = ("zoj_lsp/profiles.py", "zoj_lsp/protocol.py", "zoj_lsp/server_entrypoint.py",
+PROFILES = tuple(REGISTRY)
+SOURCES = ("zoj_lsp/profiles.py", "zoj_lsp/protocol.py", "zoj_lsp/server_entrypoint.py", "zoj_lsp/languages_extra.py", "zoj_lsp/engine_launch.py", "zoj_lsp/diagnostics_proxy.py",
            "zoj_judge_formats/catalog.py", "zoj_judge_formats/languages.py")
 IMAGE_RECEIPT = (
     "import hashlib,json;from pathlib import Path;"
@@ -34,11 +34,11 @@ IMAGE_RECEIPT = (
 
 
 def plan(images, sdk_image):
-    if set(images) != {"clangd", "pyright"} or any(not IMAGE.fullmatch(value) for value in [sdk_image, *images.values()]):
+    if not set(images).issubset({item.engine for item in REGISTRY.values()}) or not images or any(not IMAGE.fullmatch(value) for value in [sdk_image, *images.values()]):
         raise ValueError("Supply immutable SDK and both language-engine image references")
     return {"schemaVersion": 1, "catalogDigest": CATALOG_DIGEST, "sdkImage": sdk_image,
-            "images": images, "profiles": list(PROFILES), "runtime": "runsc", "maximumConcurrentSessions": 1,
-            "maximumFunctionalSeconds": 60, "source": "built-in-fixtures-only", "automaticActivation": False,
+            "images": images, "profiles": [key for key in PROFILES if REGISTRY[key].engine in images], "runtime": "runsc", "maximumConcurrentSessions": 1,
+            "maximumFunctionalSeconds": 240, "source": "built-in-fixtures-only", "automaticActivation": False,
             "maximumConfiguredMemoryReservationMiB": max(REGISTRY[key].memory_mb for key in PROFILES),
             "memoryUsageMeasurement": "not_run", "admissionAndIdleCleanupMeasurement": "not_run",
             "qualification": {"functional": "not_run", "isolation": "not_run", "concurrentLoad": "not_run"},
@@ -65,6 +65,9 @@ def configuration_evidence(item, profile):
         "pids": host.get("PidsLimit") == profile.pids,
         "virtualProcessLimit": len(nproc) == 1 and all(type(nproc[0].get(key)) is int
             and nproc[0][key] == profile.pids for key in ("Soft", "Hard")),
+        "analysisOutputNotPersisted": host.get("LogConfig", {}).get("Type") == "none",
+        "openFileLimit": any(limit.get("Name") == "nofile" and limit.get("Soft") == profile.open_files
+                             and limit.get("Hard") == profile.open_files for limit in (host.get("Ulimits") or [])),
         "privateNamespaces": host.get("PidMode", "") != "host" and host.get("IpcMode", "private") != "host",
         "noHostMounts": not host.get("Binds") and all(mount.get("Type") == "tmpfs"
             and mount.get("Destination") in {"/workspace", "/tmp"} for mount in item.get("Mounts", [])),
@@ -97,6 +100,7 @@ class Client:
     def __init__(self, session, policy):
         self.session, self.policy = session, policy
         self.next_id, self.pending, self.diagnostics = 0, {}, []
+        self.capabilities = {}
         self.reader = asyncio.create_task(self.receive())
 
     async def receive(self):
@@ -138,12 +142,19 @@ class Client:
         self.pending[request_id] = asyncio.get_running_loop().create_future()
         try:
             await self.send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
-            return await asyncio.wait_for(self.pending[request_id], 15)
+            return await asyncio.wait_for(self.pending[request_id], 60 if method == "initialize" else 20)
         finally:
             self.pending.pop(request_id, None)
 
     async def diagnostics_for(self, version, *, errors):
-        for _ in range(300):
+        deadline = time.monotonic() + 35
+        for attempt in range(600):
+            if time.monotonic() >= deadline:
+                break
+            if self.capabilities.get("diagnosticProvider") and attempt % 10 == 0:
+                report = await self.request("textDocument/diagnostic", {"textDocument": {"uri": self.policy.document.uri}})
+                if isinstance(report, dict) and report.get("kind") == "full":
+                    self.diagnostics.append({"uri": self.policy.document.uri, "version": version, "diagnostics": report.get("items", [])})
             for item in reversed(self.diagnostics):
                 if item.get("uri") == self.policy.document.uri and item.get("version") == version:
                     found = any(entry.get("severity") == 1 for entry in item.get("diagnostics", []))
@@ -168,6 +179,7 @@ async def exercise(session, profile, session_id):
             "workspace": {"configuration": True}, "textDocument": {"publishDiagnostics": {"versionSupport": True}}}})
         if not initialized or not initialized.get("capabilities"):
             raise RuntimeUnavailable("Language server did not initialize")
+        client.capabilities = initialized["capabilities"]
         await client.notify("initialized", {})
         if profile.engine == "clangd":
             prefix = "#if !defined(ONLINE_JUDGE) || !defined(BOJ)\n#error Missing profile macros\n#endif\n"
@@ -177,17 +189,36 @@ async def exercise(session, profile, session_id):
             hover = {"line": 5, "character": len("int main(void) { struct ") + 2}
             corrected = text.replace("point. }", "point.coordinate = 3; return 0; }")
             expected = "coordinate"
-        else:
+        elif profile.engine == "pyright":
             text = "import math\ndef zoj_square(value: int) -> int:\n    return value * value\nresult = zoj_square(3)\nmath.sq\nbad: str = 1\n"
             completion, hover, expected = {"line": 4, "character": 7}, {"line": 3, "character": 15}, "sqrt"
             corrected = text.replace("math.sq\n", "math.sqrt(4)\n").replace("bad: str = 1", 'bad: str = "ok"')
+        else:
+            from .fixtures_extra import fixture
+            text, corrected, completion, hover, expected = fixture(profile)
         await client.notify("textDocument/didOpen", {"textDocument": {
             "uri": uri, "languageId": profile.language_id, "version": 1, "text": text}})
         await client.diagnostics_for(1, errors=True)
-        value = await client.request("textDocument/completion", {"textDocument": {"uri": uri}, "position": completion})
-        entries = value.get("items", []) if isinstance(value, dict) else value
-        if not entries or not any(expected in entry.get("label", "") for entry in entries):
-            raise RuntimeUnavailable("Expected fixture completion was missing")
+        completion_deadline = time.monotonic() + 15
+        while True:
+            value = await client.request("textDocument/completion", {"textDocument": {"uri": uri}, "position": completion})
+            entries = value.get("items", []) if isinstance(value, dict) else value
+            if entries and any(expected in entry.get("label", "") for entry in entries):
+                break
+            if time.monotonic() >= completion_deadline:
+                raise RuntimeUnavailable("Expected fixture completion was missing")
+            await asyncio.sleep(0.25)
+        if profile.engine == "kotlin":
+            candidate = next(entry for entry in entries if expected in entry.get("label", ""))
+            resolved = await client.request("completionItem/resolve", candidate)
+            if not isinstance(resolved, dict) or resolved.get("label") != candidate.get("label"):
+                raise RuntimeUnavailable("Deferred completion did not resolve")
+            # Kotlin can return an empty edit even after resolve with snippets
+            # disabled. The shared editor's tested fallback inserts this symbol
+            # over the typed word; it never applies an empty cursor-only edit.
+            name = resolved["label"].split("(", 1)[0].strip()
+            if not resolved.get("textEdit", {}).get("newText") and not name.isidentifier():
+                raise RuntimeUnavailable("Deferred completion has no safe symbol fallback")
         value = await client.request("textDocument/hover", {"textDocument": {"uri": uri}, "position": hover})
         if not value or not value.get("contents"):
             raise RuntimeUnavailable("Fixture hover was missing")
@@ -205,16 +236,34 @@ async def exercise(session, profile, session_id):
         elif profile.language_id == "c":
             boundaries = [(f'_Static_assert(__STDC_VERSION__ >= {value}L, "profile standard");\n', errors)
                           for value, errors in [(201112, profile.id == "c99"), (201710, profile.id != "c17")]]
-        else:
+        elif profile.engine == "pyright":
             boundaries = [("type ZojAlias = int\n", profile.id in {"python311", "pypy3"}),
                           ('template = t"{1}"\n', profile.id != "python314")]
+        else:
+            from .fixtures_extra import boundaries as extra_boundaries
+            boundaries = extra_boundaries(profile)
         for version, (text, errors) in enumerate(boundaries, start=3):
             await client.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": version},
                                                          "contentChanges": [{"text": text}]})
             await client.diagnostics_for(version, errors=errors)
+        from .fixtures_extra import standard_fixture
+        standard = standard_fixture(profile)
+        if standard:
+            text, at, expected = standard
+            await client.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": 20},
+                                                         "contentChanges": [{"text": text}]})
+            deadline = time.monotonic() + 15
+            while True:
+                value = await client.request("textDocument/completion", {"textDocument": {"uri": uri}, "position": at})
+                values = value.get("items", []) if isinstance(value, dict) else value
+                if values and any(expected in entry.get("label", "") for entry in values):
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeUnavailable("Standard library completion was missing")
+                await asyncio.sleep(0.25)
         await client.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
         return {"initialize": True, "completion": True, "hover": True, "definition": True,
-                "versionedDiagnostics": True, "diagnosticsClearAfterEdit": True,
+                "versionedDiagnostics": True, "diagnosticsClearAfterEdit": True, "standardLibraryCompletion": True,
                 "languageStandardBoundaryCount": len(boundaries)}
     finally:
         await client.close()
@@ -238,11 +287,17 @@ async def run_trial(runtime, profile_id, image):
         result["configuration"] = configuration_evidence(item, profile)
         raw = await runtime.command("exec", "--user", "10001:10001", session.name, "python", "-c", IMAGE_RECEIPT)
         result["imageReceipt"] = image_receipt_evidence(json.loads(raw), profile.engine)
-        result["functional"] = await asyncio.wait_for(exercise(session, profile, sid), 60)
+        result["functional"] = await asyncio.wait_for(exercise(session, profile, sid), 240)
         result["passed"] = True
     except Exception as error:
         # Neither compiler diagnostics, source nor raw daemon output enters a receipt.
         result["failure"] = type(error).__name__
+        known = {"Expected versioned fixture diagnostics were missing", "Expected fixture completion was missing",
+                 "Fixture hover was missing", "Current-document fixture definition was missing", "Language server did not initialize",
+                 "Language server did not start", "Fixture language server stopped", "Fixture language request failed",
+                 "Analysis image source and server-lock receipt mismatch", "Analysis container configuration did not match its resource boundary"}
+        if str(error) in known:
+            result["failureStage"] = str(error)
     finally:
         try:
             if await session.close() and await runtime.inspect(session.name) is None:
@@ -266,14 +321,15 @@ async def execute(images, sdk_image, *, report=None, record=None):
     runtimes = json.loads(await runtime.command("info", "--format", "{{json .Runtimes}}"))
     if "runsc" not in runtimes:
         raise RuntimeUnavailable("The dedicated Docker daemon has no runsc runtime")
-    manifest = {profile: {"engine": REGISTRY[profile].engine, "image": images[REGISTRY[profile].engine]} for profile in PROFILES}
+    selected = report["profiles"]
+    manifest = {profile: {"engine": REGISTRY[profile].engine, "image": images[REGISTRY[profile].engine]} for profile in selected}
     await runtime.verify_profiles(manifest)
     for engine, reference in images.items():
         metadata = json.loads(await runtime.command("image", "inspect", reference))[0]
         if metadata["Config"].get("Labels", {}).get("kr.zoj.lsp.toolchain-image") != sdk_image:
             raise RuntimeUnavailable("Analysis image SDK pin does not match the reviewed toolchain")
     report["trials"] = []
-    for profile in PROFILES:
+    for profile in selected:
         report["pendingProfileId"] = profile
         record(report)
         trial = await run_trial(runtime, profile, images[REGISTRY[profile].engine])
@@ -282,7 +338,7 @@ async def execute(images, sdk_image, *, report=None, record=None):
         record(report)
         if not trial["passed"]:
             break
-    passed = len(report["trials"]) == len(PROFILES) and all(trial["passed"] for trial in report["trials"])
+    passed = len(report["trials"]) == len(selected) and all(trial["passed"] for trial in report["trials"])
     report["qualification"] = {"functional": "passed" if passed else "failed",
         "isolation": "configuration_verified_only" if passed else "incomplete", "concurrentLoad": "not_run"}
     report["passed"] = passed
@@ -313,12 +369,13 @@ def write_report(path, report):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--toolchain-image", required=True)
-    parser.add_argument("--clangd-image", required=True)
-    parser.add_argument("--pyright-image", required=True)
+    for engine in {item.engine for item in REGISTRY.values()}:
+        parser.add_argument("--" + engine + "-image")
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args(argv)
-    images = {"clangd": args.clangd_image, "pyright": args.pyright_image}
+    images = {engine: value for engine in {item.engine for item in REGISTRY.values()}
+              if (value := getattr(args, engine.replace("-", "_") + "_image"))}
     report = plan(images, args.toolchain_image)
     if args.execute:
         if args.report is None or args.report.exists():

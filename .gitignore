@@ -16,3 +16,6 @@ artifacts/
 dist/
 build/
 *.egg-info/
+
+lsp_runtimes/cache/*
+!lsp_runtimes/cache/.gitkeep

@@ -109,6 +109,7 @@ def test_docker_command_has_no_host_mounts_network_secrets_or_user_command_path(
     assert args[args.index("--network") + 1] == "none" and "--read-only" in args
     assert args[args.index("--user") + 1] == "10001:10001"
     assert args[args.index("--runtime") + 1] == "runsc"
+    assert args[args.index("--log-driver") + 1] == "none"
     assert args[args.index("--memory") + 1] == args[args.index("--memory-swap") + 1] == "1024m"
     assert args[args.index("--pids-limit") + 1] == "96" and "--cpus" in args
     assert "--mount" not in args and "-v" not in args and "--privileged" not in args

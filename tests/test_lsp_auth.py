@@ -21,7 +21,7 @@ VALUES = dict(issuer="contest", secret=KEY, subject="account-1", context="contes
 
 def test_analysis_scope_is_shared_and_does_not_enable_other_submission_profiles():
     from zoj_lsp.profiles import IMPLEMENTED_ENGINES, REGISTRY
-    assert len(ANALYSIS_PROFILE_IDS) == 11 and len(REGISTRY) == 22
+    assert len(ANALYSIS_PROFILE_IDS) == 22 and len(REGISTRY) == 22
     assert set(ANALYSIS_PROFILE_IDS) == {name for name, profile in REGISTRY.items() if profile.engine in IMPLEMENTED_ENGINES}
     for name in REGISTRY:
         assert supports_analysis_profile(name) is (name in ANALYSIS_PROFILE_IDS)

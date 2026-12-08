@@ -3,7 +3,7 @@
 Registry membership is not qualification: only an explicit, pinned deployment
 manifest can enable a profile. This module also runs in secret-free LS images.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
 import hashlib
 import json
 from pathlib import Path
@@ -18,7 +18,7 @@ FAMILIES = {
     "kotlin": "kotlin", "javascript": "typescript", "typescript": "typescript",
     "csharp": "roslyn", "go": "gopls", "rust": "rust-analyzer",
 }
-IMPLEMENTED_ENGINES = {"clangd", "pyright"}
+IMPLEMENTED_ENGINES = set(ENGINES)
 IMAGE = re.compile(r"(?:sha256:[0-9a-f]{64}|[a-zA-Z0-9./:_-]+@sha256:[0-9a-f]{64})\Z")
 SESSION = re.compile(r"[0-9a-f]{32}\Z")
 
@@ -34,6 +34,7 @@ class Profile:
     pids: int = 96
     workspace_mb: int = 16
     temporary_mb: int = 64
+    open_files: int = 128
 
     def uri(self, session_id):
         if not SESSION.fullmatch(session_id):
@@ -41,12 +42,19 @@ class Profile:
         return f"file:///workspace/{session_id}/{self.source_name}"
 
 
-REGISTRY = {
-    key: Profile(key, FAMILIES[item["monacoLanguage"]], item["sourceName"],
-                 item["monacoLanguage"], 512 if item["monacoLanguage"] == "python" else
-                 1536 if item["monacoLanguage"] in {"java", "kotlin", "csharp"} else 1024)
-    for key, item in PROFILES.items()
-}
+def make_profile(key, item):
+    language = item["monacoLanguage"]
+    if FAMILIES[language] in {"clangd", "pyright"}:
+        return Profile(key, FAMILIES[language], item["sourceName"], language, 512 if language == "python" else 1024)
+    heavy = language in {"java", "kotlin", "csharp"}
+    return Profile(key, FAMILIES[language], item["sourceName"], language,
+                   2048 if language == "kotlin" else 1536 if heavy else 512 if language == "python" else 1024,
+                   cpu=2.0 if language == "kotlin" else 1.0, pids=192 if heavy else 128,
+                   workspace_mb=128 if heavy else 32, temporary_mb=512 if language in {"kotlin", "csharp", "go"} else 192 if heavy else 128,
+                   open_files=1024 if heavy else 256)
+
+
+REGISTRY = {key: make_profile(key, item) for key, item in PROFILES.items()}
 
 
 def configuration(profile_id):
@@ -59,6 +67,7 @@ def configuration(profile_id):
             "compile": item["compile"], "compiler": item["compile"][0],
             "arguments": ["/opt/zoj-lsp/bin/clangd", "--enable-config=false", "--background-index=false",
                           "--clang-tidy=false", "--header-insertion=never", "--pch-storage=memory",
+                          "--function-arg-placeholders=false",
                           "--limit-results=100", "-j=1", "--log=error",
                           "--query-driver=" + item["compile"][0]],
         }
@@ -73,15 +82,13 @@ def configuration(profile_id):
                          "diagnosticMode": "openFilesOnly", "typeCheckingMode": "basic",
                          "extraPaths": [], "useLibraryCodeForTypes": True},
         }
-    # Later engines are listed for truthful capability negotiation, not started.
-    return {"engine": profile.engine, "sourceName": profile.source_name,
-            "qualificationRequired": True, "compiler": item.get("compiler"),
-            "runtimeProfileId": item["profile_id"], "version": item["version"]}
+    from .languages_extra import configuration as extra_configuration
+    return extra_configuration(profile)
 
 
 def configuration_digest(profile_id):
     content = {"catalogDigest": CATALOG_DIGEST, "profileId": profile_id,
-               "configuration": configuration(profile_id)}
+               "configuration": configuration(profile_id), "limits": asdict(REGISTRY[profile_id])}
     return hashlib.sha256(json.dumps(content, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -115,7 +122,8 @@ def server_settings(profile_id):
     if REGISTRY[profile_id].engine == "pyright":
         return {"python": {"pythonPath": config["pythonPath"], "analysis": config["analysis"]},
                 "python.analysis": config["analysis"]}
-    return {}
+    from .languages_extra import settings
+    return settings(REGISTRY[profile_id])
 
 
 def prepare_workspace(profile_id, session_id, *, base=Path("/workspace")):
@@ -140,4 +148,19 @@ def prepare_workspace(profile_id, session_id, *, base=Path("/workspace")):
             "pythonPlatform": "Linux", "typeCheckingMode": "basic", "extraPaths": [],
             "executionEnvironments": [{"root": ".", "pythonVersion": config["pythonVersion"], "extraPaths": []}],
         }))
-    return root, tuple(config["arguments"])
+    else:
+        from .languages_extra import prepare
+        prepare(profile, root)
+    return root, tuple(config["arguments"]) + ((str(root),) if profile.engine not in {"clangd", "pyright"} else ())
+
+
+def initialization_options(profile_id):
+    settings = server_settings(profile_id)
+    engine = REGISTRY[profile_id].engine
+    if engine == "jdtls":
+        return {"settings": settings}
+    if engine == "rust-analyzer":
+        return settings["rust-analyzer"]
+    if engine == "gopls":
+        return settings["gopls"]
+    return settings

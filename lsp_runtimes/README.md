@@ -1,9 +1,9 @@
 # Language-server images
 
-The first runtime adapters implement clangd and Pyright for seven C/C++ and four
-Python catalogue profiles. The registry also identifies the remaining submission
-profiles so clients can receive an unavailable result consistently. Those engines
-need their own adapter and qualification before activation.
+Eight adapters cover all 22 submission profiles. Besides clangd and Pyright,
+images provide JDTLS, Kotlin LSP, typescript-language-server, csharp-ls, gopls and
+rust-analyzer. Each remains unavailable until its immutable image, profile and
+resource boundaries have been qualified on the dedicated VM.
 
 `servers.lock.json` pins the upstream server archives and checksums. The SDK layer
 comes from the existing, qualified submission toolchain catalogue. Consequently
@@ -21,6 +21,7 @@ the repository root:
 ```sh
 python -m lsp_runtimes.build clangd --toolchain-image "$TOOLCHAIN_IMAGE" --tag zoj-lsp:clangd
 python -m lsp_runtimes.build pyright --toolchain-image "$TOOLCHAIN_IMAGE" --tag zoj-lsp:pyright
+# Other engine names: jdtls kotlin typescript roslyn gopls rust-analyzer
 ```
 
 BuildKit does not interpret a local config ID as a distribution reference in
@@ -77,3 +78,13 @@ enables a profile automatically.
 Upstream references: [clangd releases](https://github.com/clangd/clangd/releases),
 [clangd compile commands](https://clangd.llvm.org/design/compile-commands),
 [Pyright configuration](https://github.com/microsoft/pyright/blob/main/docs/configuration.md).
+
+
+The installer can reuse checksum-addressed upstream archives in
+`lsp_runtimes/cache/`. A read-only BuildKit bind supplies this optional cache;
+archives are checked identically and never copied into the runtime layer. Keep
+only `.gitkeep` in version control. Kotlin's bundled JBR is excluded and the SDK
+JDK25 launches analysis; Kotlin compilation and APIs still use the selected
+1.9/JDK8 or 2.4/JDK21 catalogue. Roslyn's analysis-only .NET10 SDK reads explicit
+.NET6 reference assemblies and C#10 projects, with offline restore sources.
+The judge runtime image and language catalogue are not modified by these tools.

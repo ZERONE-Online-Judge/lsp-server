@@ -23,6 +23,98 @@
       "prefix": "package/",
       "destination": "pyright",
       "source": "https://github.com/microsoft/pyright/releases/tag/1.1.414"
+    },
+    "jdtls": {
+      "version": "1.64.0",
+      "url": "https://download.eclipse.org/jdtls/milestones/1.64.0/jdt-language-server-1.64.0-202612071418.tar.gz",
+      "algorithm": "sha256",
+      "checksum": "3621cbc4649c676873676bfde8bcf07bf3ed08da19e04bd98ab8aff5debdf6fd",
+      "archive": "tar",
+      "prefix": "",
+      "destination": "jdtls"
+    },
+    "kotlin": {
+      "version": "271.3588.0",
+      "url": "https://download.jetbrains.com/language-server/kotlin-server/271.3588.0/kotlin-server-271.3588.0.tar.gz",
+      "algorithm": "sha256",
+      "checksum": "0232cf959ff59e138c7ce2e8665018ca4622cad1088d63aa727e5b4f6ce73717",
+      "archive": "tar",
+      "prefix": "kotlin-server-271.3588.0/",
+      "destination": "kotlin",
+      "maxArchiveMiB": 380,
+      "maxExpandedMiB": 1300,
+      "excludePrefixes": [
+        "jbr/"
+      ],
+      "executables": [
+        "bin/intellij-server"
+      ]
+    },
+    "typescript": {
+      "version": "3.3.2",
+      "url": "https://registry.npmjs.org/typescript-language-server/-/typescript-language-server-3.3.2.tgz",
+      "algorithm": "sha256",
+      "checksum": "206c4a18f201d19180f960b23acd4ccb20f5dcb8345cba25e5f681873a084bef",
+      "archive": "tar",
+      "prefix": "package/",
+      "destination": "typescript"
+    },
+    "roslyn": {
+      "version": "0.28.0",
+      "url": "https://api.nuget.org/v3-flatcontainer/csharp-ls/0.28.0/csharp-ls.0.28.0.nupkg",
+      "algorithm": "sha256",
+      "checksum": "8f815e4f22674106a8244beba07e4b4b062e31528e404aa8489312effb8c0e0c",
+      "archive": "zip",
+      "prefix": "",
+      "destination": "csharp-ls",
+      "components": [
+        {
+          "version": "10.0.404",
+          "url": "https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.404/dotnet-sdk-10.0.404-linux-x64.tar.gz",
+          "algorithm": "sha512",
+          "checksum": "577d0eb17fec33d029104c5c63a1ab0accc3e28776274abef2218dbac5af18d2109b5406d26b31d76f5c245215e3ba0926a94c20246c672c41847c9e1eb1dc50",
+          "archive": "tar",
+          "prefix": "./",
+          "destination": "dotnet-analysis",
+          "maxArchiveMiB": 260,
+          "executable": "dotnet",
+          "executablePrefixes": [
+            "packs/",
+            "shared/",
+            "sdk/"
+          ]
+        }
+      ]
+    },
+    "gopls": {
+      "version": "0.20.0",
+      "url": "https://proxy.golang.org/golang.org/x/tools/gopls/@v/v0.20.0.zip",
+      "algorithm": "sha256",
+      "checksum": "ebaeab7ce9e90b2f50bd15688843f6f6392897532cdc4826b34a5454d0153357",
+      "archive": "zip",
+      "prefix": "golang.org/x/tools/gopls@v0.20.0/",
+      "destination": "gopls-source"
+    },
+    "rust-analyzer": {
+      "version": "1.90.0",
+      "url": "https://static.rust-lang.org/dist/2025-09-18/rust-analyzer-1.90.0-x86_64-unknown-linux-gnu.tar.xz",
+      "algorithm": "sha256",
+      "checksum": "c673a3cc0ce281362101566809c52c5358a9f1263a966cf19dd86e5a08f42634",
+      "archive": "tar",
+      "prefix": "rust-analyzer-1.90.0-x86_64-unknown-linux-gnu/",
+      "destination": "rust-analyzer",
+      "executable": "rust-analyzer-preview/bin/rust-analyzer",
+      "components": [
+        {
+          "version": "1.90.0",
+          "url": "https://static.rust-lang.org/dist/2025-09-18/rust-src-1.90.0.tar.xz",
+          "algorithm": "sha256",
+          "checksum": "cde088d57064d151b2236f4619aea4a8207e0709eb3035ddc6617d609ab7d453",
+          "archive": "tar",
+          "prefix": "rust-src-1.90.0/",
+          "destination": "rust-src"
+        }
+      ]
     }
   }
 }

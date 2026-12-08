@@ -14,6 +14,7 @@ def main():
         path.mkdir(mode=0o700, exist_ok=True)
     environment = {
         "PATH": "/opt/zoj-lsp/bin:/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp/home",
+        "PYTHONPATH": "/opt/zoj-lsp/python", "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1",
         "XDG_CACHE_HOME": "/tmp/cache", "TMPDIR": "/tmp", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
         "GOTOOLCHAIN": "local", "GOPROXY": "off", "GOSUMDB": "off", "GOWORK": "off",
     }

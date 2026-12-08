@@ -17,10 +17,10 @@ directory along with the generated `zoj_lsp_auth.sha256` file, then install the
 pinned local requirement. Both Docker recipes verify that checksum before
 installation. No registry download is needed for this package.
 
-The package version comes from `zoj_lsp_auth.__version__`. Version 1.0.1 also
-defines the first 11 implemented analysis profiles in `ANALYSIS_PROFILE_IDS` and
+The package version comes from `zoj_lsp_auth.__version__`. Version 1.1.0 defines all 22 catalogue analysis profiles in `ANALYSIS_PROFILE_IDS` and
 `supports_analysis_profile`. Both issuers use that common list before minting a
-ticket. The submission catalogue still has 22 languages; unsupported analysis
+ticket. A signed ticket does not enable a profile: the gateway additionally requires
+a qualified immutable image manifest. Unavailable analysis
 must not disable code editing or submission. Ticket wire version 1 is unchanged.
 
 Tickets use HMAC-SHA256 with a dedicated key for each issuer (`contest` and

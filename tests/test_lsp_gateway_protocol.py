@@ -224,3 +224,16 @@ def test_full_sync_language_servers_receive_reconstructed_current_text():
         "textDocument": {"uri": peer.document.uri, "version": 2}, "contentChanges": [
             {"range": {"start": {"line": 0, "character": 1}, "end": {"line": 0, "character": 2}}, "text": "HELLO"}]}})
     assert forwarded["params"]["contentChanges"] == [{"text": "aHELLOc"}]
+
+
+def test_diagnostic_pull_stays_bound_to_document_version():
+    policy = PeerPolicy(REGISTRY['java21'], 'a' * 32)
+    policy.initialized = True
+    uri = policy.document.uri
+    policy.from_client({'jsonrpc': '2.0', 'method': 'textDocument/didOpen', 'params': {
+        'textDocument': {'uri': uri, 'languageId': 'java', 'version': 1, 'text': 'class Main {}'}}})
+    request, _ = policy.from_client({'jsonrpc': '2.0', 'id': 3, 'method': 'textDocument/diagnostic', 'params': {'textDocument': {'uri': uri}}})
+    policy.from_client({'jsonrpc': '2.0', 'method': 'textDocument/didChange', 'params': {
+        'textDocument': {'uri': uri, 'version': 2}, 'contentChanges': [{'text': 'class Main { int x; }'}]}})
+    result, _ = policy.from_server({'jsonrpc': '2.0', 'id': request['id'], 'result': {'kind': 'full', 'items': []}})
+    assert result['error']['code'] == -32801

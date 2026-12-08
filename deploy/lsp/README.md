@@ -33,12 +33,25 @@ separately designed shared replay/admission boundary.
 ## Language profiles
 
 The registry describes all 22 submission profiles and eight engine families.
-Initial engine implementation is **clangd for C99/C11/C17/C++14/17/20/23** and
-**Pyright for CPython 3.11/3.13/3.14 and PyPy's Python 3.10**. Each profile keeps
-the catalogue compiler/standard/macros/interpreter configuration. Other engines
-are explicitly unimplemented/unqualified, and cannot be enabled by flipping a
-manifest flag. LS diagnostics assist editing; the actual judge compiler remains
-authoritative (clangd is not GCC, and Pyright is not the Python interpreter).
+Adapters cover all 22 catalogue options: clangd, Pyright, JDTLS, Kotlin LSP,
+TypeScript language server, csharp-ls/Roslyn, gopls and rust-analyzer. SDK and
+language/API versions come from each selected submission profile, never from
+browser settings. An implemented adapter alone does not enable its profile.
+
+Java, Kotlin, JavaScript/TypeScript and Rust diagnostic pulls use an immutable
+source snapshot and the selected catalogue compiler when native diagnostics
+cannot provide the required version binding. No submitted program, annotation
+processor, user build script, package manager or compiler plugin is executed.
+Compiler children share the same session cgroup, are time/output bounded and
+are killed/reaped on cancellation. Temporary files are removed after a request.
+Unversioned native pushes are never stamped with the latest document version.
+
+The 12GiB VM keeps an 8GiB aggregate reservation limit, eight total sessions and
+two per account. Kotlin sessions reserve 2GiB/2 CPUs; Java/C# 1.5GiB/1 CPU;
+JavaScript/TypeScript, Go and Rust 1GiB/1 CPU. Existing C/C++ and Python limits
+remain 1GiB/0.5 CPU and 512MiB/0.5 CPU. Heavy sessions therefore reduce admission
+before exhausting VM memory. Engine stdout logging is disabled; diagnostics and
+code are not retained in Docker logs. Actual judging resources are unchanged.
 
 `profiles.disabled.json` is generated with:
 

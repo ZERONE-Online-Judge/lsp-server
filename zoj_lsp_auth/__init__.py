@@ -12,9 +12,11 @@ import time
 from typing import Mapping
 from urllib.parse import urlsplit
 
-__version__ = "1.0.1"
+__version__ = "1.1.0"
 ANALYSIS_PROFILE_IDS = ("c99", "c11", "c17", "cpp14", "cpp17", "cpp20", "cpp23",
-                        "python311", "python313", "python314", "pypy3")
+                        "python311", "python313", "python314", "pypy3",
+                        "java8", "java17", "java21", "java25", "kotlin", "kotlin24",
+                        "javascript", "typescript", "csharp", "go", "rust2024")
 MAX_TICKET_BYTES = 4096
 TICKET_TTL_SECONDS = 30
 AUTHORIZATION_LEASE_SECONDS = 60

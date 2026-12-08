@@ -47,7 +47,7 @@ def sdk_alias(image_id):
 def build(engine, base_image, tag):
     from zoj_judge_formats.catalog import CATALOG_DIGEST
 
-    if engine not in {"clangd", "pyright"} or not PINNED.fullmatch(base_image) or not TAG.fullmatch(tag):
+    if engine not in {"clangd", "pyright", "jdtls", "kotlin", "typescript", "roslyn", "gopls", "rust-analyzer"} or not PINNED.fullmatch(base_image) or not TAG.fullmatch(tag):
         raise ValueError("An implemented engine, immutable SDK image and explicit tag are required")
     image = inspect_image(base_image)
     if image["Config"].get("Labels", {}).get("org.zoj.judge.catalog.digest") != CATALOG_DIGEST:
@@ -71,7 +71,7 @@ def build(engine, base_image, tag):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("engine", choices=("clangd", "pyright"))
+    parser.add_argument("engine", choices=("clangd", "pyright", "jdtls", "kotlin", "typescript", "roslyn", "gopls", "rust-analyzer"))
     parser.add_argument("--toolchain-image", required=True)
     parser.add_argument("--tag", required=True)
     args = parser.parse_args()

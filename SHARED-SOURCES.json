@@ -1,10 +1,10 @@
 {
   "source_repository": "https://github.com/ZERONE-Online-Judge/core-services-v1",
-  "source_commit": "111507ce8cc52d212a7b230c48b6002a999460bd",
+  "source_commit": "492e843ef455062c5832fe8e7dfb3174ab0af596",
   "files": {
-    "packages/lsp-auth/README.md": "f8cdd63b22c867424a381226ee010d1ef2620a532d34e4df23ef522d24bbfdc6",
+    "packages/lsp-auth/README.md": "973ed772662d97fc0db641dc71da00e33789c080f486406853798d92a0ee3f90",
     "packages/lsp-auth/build_wheel.py": "368c2f5664283329ff2f4c6bfb6577a84f33daa5376fa1113723e3815a93f119",
-    "zoj_lsp_auth/__init__.py": "dc84d94d66b913922039d18799eed6186e04d2fadc93661523005539e04fc52c",
+    "zoj_lsp_auth/__init__.py": "ae426ec261b9d7db68373a0f044d60d3cfddc1b17b710fc703a83e993ad0039d",
     "zoj_judge_formats/__init__.py": "4495909d8915363d164dd81d1fc266e45456bad97992cbf7b1d01acc8d906df6",
     "zoj_judge_formats/catalog.py": "cd748a8a454e470b0530016b36ddae912a1d24a387ab17c2688989668ac3c0a5",
     "zoj_judge_formats/languages.py": "fb8548a39f0e0d394aa3e620a7010d840cc8b9b9e08b583790f8628ff0bac43d"

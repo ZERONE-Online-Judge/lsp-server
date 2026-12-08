@@ -20,8 +20,9 @@ def metadata(profile):
     return {"HostConfig": {"Runtime": "runsc", "NetworkMode": "none", "ReadonlyRootfs": True,
         "Privileged": False, "CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges=true"],
         "Memory": profile.memory_mb * 1024**2, "MemorySwap": profile.memory_mb * 1024**2,
-        "NanoCpus": int(profile.cpu * 10**9), "PidsLimit": profile.pids, "Binds": None,
-        "Ulimits": [{"Name": "nproc", "Soft": profile.pids, "Hard": profile.pids}],
+        "NanoCpus": int(profile.cpu * 10**9), "PidsLimit": profile.pids, "Binds": None, "LogConfig": {"Type": "none"},
+        "Ulimits": [{"Name": "nproc", "Soft": profile.pids, "Hard": profile.pids},
+                    {"Name": "nofile", "Soft": profile.open_files, "Hard": profile.open_files}],
         "Tmpfs": {"/workspace": f"rw,noexec,nosuid,nodev,size={profile.workspace_mb}m,mode=0700",
                   "/tmp": f"rw,noexec,nosuid,nodev,size={profile.temporary_mb}m,mode=0700"}},
         "Config": {"User": "10001:10001"}, "Mounts": []}
