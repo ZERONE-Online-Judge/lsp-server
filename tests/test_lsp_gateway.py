@@ -711,3 +711,61 @@ def test_admin_snapshot_is_private_and_tracks_lifetime_without_credentials(tmp_p
         assert client.get(path, headers=headers).status_code == 403
     with pytest.raises(ValueError):
         settings(tmp_path, monitor_secret=SECRET)
+
+
+def test_fifo_waiting_reclaims_oldest_only_after_one_minute(tmp_path):
+    mono = [0.0]
+    app = create_app(settings(tmp_path, max_sessions=2, max_waiting=2), runtime_factory=FakeRuntime,
+                     wall_clock=lambda: NOW, monotonic_clock=lambda: mono[0])
+    with TestClient(app) as client, ExitStack() as stack:
+        def join(subject):
+            ws = stack.enter_context(client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}))
+            ws.send_json({"type": "authenticate", "ticket": token(subject=subject), "queue": True})
+            return ws, ws.receive_json()
+        oldest, ready = join("first")
+        assert ready["type"] == "ready"
+        mono[0] = 2
+        second, ready = join("second")
+        assert ready["type"] == "ready"
+        mono[0] = 59.9
+        head, queued = join("third")
+        assert queued["type"] == "queued" and queued["position"] == 1
+        assert queued["estimateSeconds"] == 5
+        tail, queued = join("fourth")
+        assert queued["position"] == 2 and len(app.state.runtime.engines) == 2
+        assert join("fifth")[1]["reason"] == "capacity"
+        assert not app.state.admission.reclaimed
+        mono[0] = 60
+        assert oldest.receive_json()["reason"] == "reclaimed"
+        assert head.receive_json()["type"] == "ready"
+        assert tail.receive_json()["position"] == 1
+        assert app.state.runtime.engines[0].closed and not app.state.runtime.engines[1].closed
+        second.close()
+        assert tail.receive_json()["type"] == "ready"
+        assert not app.state.admission.waiting and app.state.admission.reclaimed == 1
+
+
+def test_waiting_renewal_disconnect_timeout_and_replay(tmp_path):
+    mono, wall = [0], [NOW]
+    app = create_app(settings(tmp_path, max_sessions=1, max_wait_seconds=90), runtime_factory=FakeRuntime,
+                     wall_clock=lambda: wall[0], monotonic_clock=lambda: mono[0])
+    with TestClient(app) as client, client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as first:
+        assert auth(first, token())["type"] == "ready"
+        sid = uuid4().hex
+        ticket = token(sid=sid, subject="waiting")
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as ws:
+            ws.send_json({"type": "authenticate", "ticket": ticket, "queue": True})
+            assert ws.receive_json()["position"] == 1
+            wall[0] += 25
+            ws.send_json({"type": "renew", "ticket": token(sid=sid, subject="waiting", now=wall[0])})
+            assert ws.receive_json()["type"] == "renewed"
+        assert not app.state.admission.waiting
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as ws:
+            ws.send_json({"type": "authenticate", "ticket": ticket, "queue": True})
+            assert ws.receive_json()["type"] == "unavailable"
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as ws:
+            ws.send_json({"type": "authenticate", "ticket": token(now=wall[0]), "queue": True})
+            assert ws.receive_json()["position"] == 1
+            mono[0] = 90
+            assert ws.receive_json()["reason"] == "queue_timeout"
+        assert not app.state.admission.waiting and app.state.admission.reclaimed == 0

@@ -9,6 +9,7 @@ from pathlib import Path
 import time
 from uuid import uuid4
 
+from anyio import CancelScope
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -39,6 +40,8 @@ class Lease:
     started: float | None = None
     last_activity: float | None = None
     warm: bool = False
+    queued_at: float = 0
+    reclaimed: bool = False
 
 
 class Admission:
@@ -50,23 +53,108 @@ class Admission:
         self.ledger = None
         self.retained_after_cleanup_failure = set()
 
-    async def take(self, claims, now):
+        self.waiting = {}  # insertion order is admission order
+        self.reclaimed = 0
+
+    def _fits(self, memory):
+        return (len(self.sessions) < self.settings.max_sessions and
+                sum(item.memory_mb for item in self.sessions.values()) + memory <= self.settings.max_reserved_memory_mb)
+
+    async def take(self, claims, now, *, queue=False, current=0):
         async with self.lock:
-            if claims.session_id in self.sessions:
+            if claims.session_id in self.sessions or claims.session_id in self.waiting:
                 raise AdmissionError("session_in_use")
             memory = REGISTRY[claims.profile_id].memory_mb
-            if (len(self.sessions) >= self.settings.max_sessions
-                    or sum(lease.claims.sub == claims.sub for lease in self.sessions.values()) >= self.settings.max_account_sessions
-                    or sum(lease.memory_mb for lease in self.sessions.values()) + memory > self.settings.max_reserved_memory_mb):
+            # Count waiting clients against their account limit, but do not
+            # allocate a worker or reserve RAM until they reach the front.
+            owned = sum(item.claims.sub == claims.sub for group in (self.sessions, self.waiting)
+                        for item in group.values())
+            if owned >= self.settings.max_account_sessions:
+                raise AdmissionError("account_capacity" if queue else "capacity")
+            waiting = bool(self.waiting) or not self._fits(memory)
+            if memory > self.settings.max_reserved_memory_mb or (
+                    waiting and (not queue or len(self.waiting) >= self.settings.max_waiting)):
                 raise AdmissionError("capacity")
             lease = Lease(claims, memory, min(claims.iat + 60, now + 60))
             if lease.authorized_until <= now:
                 raise AdmissionError("authorization_expired")
-            # Verification permits a five-second clock skew. Keep the durable
-            # nonce through that window and commit it before admission/spawning.
             self._consume(claims, now)
-            self.sessions[claims.session_id] = lease
+            if waiting:
+                lease.state, lease.queued_at = "queued", current
+                self.waiting[claims.session_id] = lease
+            else:
+                self.sessions[claims.session_id] = lease
             return lease
+
+    async def advance(self, lease, now, current):
+        async with self.lock:
+            if lease.authorized_until <= now:
+                raise AdmissionError("authorization_expired")
+            if current - lease.queued_at >= self.settings.max_wait_seconds:
+                raise AdmissionError("queue_timeout")
+            sid = lease.claims.session_id
+            position = list(self.waiting).index(sid) + 1
+            # Only the head can request evictions. Give it enough remaining
+            # authorization for worker startup, even after a long queue.
+            if position != 1 or lease.authorized_until - now < 12:
+                return position
+            if self._fits(lease.memory_mb):
+                self.sessions[sid] = self.waiting.pop(sid)
+                lease.state = "starting"
+                return 0
+            # A closing container remains charged. Wait for removal before
+            # choosing more victims, including on concurrent wakeups.
+            if any(row.state == "closing" for row in self.sessions.values()):
+                return position
+            needed = sum(row.memory_mb for row in self.sessions.values()) + lease.memory_mb
+            victims = []
+            eligible = (row for row in self.sessions.values() if row.state == "active"
+                        and row.last_activity is not None
+                        and current - row.last_activity >= self.settings.reclaim_idle_seconds)
+            for row in sorted(eligible, key=lambda row: row.last_activity):
+                victims.append(row)
+                needed -= row.memory_mb
+                if needed <= self.settings.max_reserved_memory_mb:
+                    # Do not evict anyone if the eligible set cannot fit this request.
+                    for victim in victims:
+                        victim.state, victim.reclaimed = "closing", True
+                    self.reclaimed += len(victims)
+                    break
+            return position
+
+    def estimates(self, current):
+        """Simulate FIFO reservations assuming no more edits, rounded up to 5s."""
+        import math
+        settings = self.settings
+        # Allow a short cleanup interval. A failed removal has no known ETA.
+        slots = []
+        for row in self.sessions.values():
+            if row.state == "cleanup_pending":
+                release = float("inf")
+            elif row.state == "closing":
+                release = 2
+            elif row.state == "starting":
+                release = settings.reclaim_idle_seconds + 2
+            else:
+                release = max(0, min(
+                    row.last_activity + min(settings.reclaim_idle_seconds, settings.idle_seconds),
+                    row.started + settings.max_session_seconds) - current) + 2
+            slots.append((release, row.memory_mb))
+        slots.sort()
+        used = sum(size for _, size in slots)
+        elapsed = 0
+        estimates = {}
+        for sid, item in self.waiting.items():
+            while slots and (len(slots) >= settings.max_sessions or
+                             used + item.memory_mb > settings.max_reserved_memory_mb):
+                when, size = slots.pop(0)
+                elapsed = max(elapsed, when)
+                used -= size
+            estimates[sid] = max(5, math.ceil(elapsed / 5) * 5) if math.isfinite(elapsed) else None
+            slots.append((elapsed + min(settings.reclaim_idle_seconds, settings.idle_seconds) + 2, item.memory_mb))
+            slots.sort()
+            used += item.memory_mb
+        return estimates
 
     def _consume(self, claims, now):
         if self.ledger is None:
@@ -90,6 +178,7 @@ class Admission:
 
     async def release(self, lease, clean=True):
         async with self.lock:
+            self.waiting.pop(lease.claims.session_id, None)
             if clean:
                 self.sessions.pop(lease.claims.session_id, None)
             else:
@@ -234,6 +323,7 @@ def create_app(settings=None, *, runtime_factory=None, wall_clock=time.time, mon
         # serialize a lease, ticket, document URI, account or real session ID.
         current = monotonic_clock()
         pool = warm.status()
+        estimates = admission.estimates(current)
         sessions = [{
             "id": lease.display_id, "service": lease.claims.iss, "profile": lease.claims.profile_id,
             "engine": REGISTRY[lease.claims.profile_id].engine, "state": lease.state,
@@ -257,6 +347,12 @@ def create_app(settings=None, *, runtime_factory=None, wall_clock=time.time, mon
             "combined_limit_mib": settings.combined_memory_mb,
             "idle_limit_seconds": settings.idle_seconds, "session_limit_seconds": settings.max_session_seconds,
             "warm_failures": warm.failures, "retirements": warm.retirements,
+            "queue_limit": settings.max_waiting, "queue_timeout_seconds": settings.max_wait_seconds,
+            "reclaim_idle_seconds": settings.reclaim_idle_seconds, "reclaimed": admission.reclaimed,
+            "waiting": [{"estimate_seconds": estimates[row.claims.session_id],
+                         "id": row.display_id, "service": row.claims.iss, "profile": row.claims.profile_id,
+                         "memory_mib": row.memory_mb, "wait_seconds": int(current - row.queued_at)}
+                        for row in admission.waiting.values()],
             "sessions": sessions, "engines": engines,
         }}, headers={"Cache-Control": "private, no-store"})
 
@@ -276,7 +372,7 @@ def create_app(settings=None, *, runtime_factory=None, wall_clock=time.time, mon
         # Reserve before the first await: an allowed Origin is public knowledge,
         # not authentication. Slow first frames cannot allocate unbounded sockets.
         if (len(pending_auth) >= settings.max_pending_auth
-                or len(connections) >= settings.max_sessions + settings.max_pending_auth):
+                or len(connections) >= settings.max_sessions + settings.max_pending_auth + settings.max_waiting):
             await websocket.close(code=1013)
             return
         connections.add(websocket)
@@ -298,11 +394,42 @@ def create_app(settings=None, *, runtime_factory=None, wall_clock=time.time, mon
             first = parse_message(await asyncio.wait_for(receive_text(websocket), settings.first_message_seconds))
             if first.get("type") != "authenticate":
                 raise AdmissionError("authentication_required")
+            queue = first.get("queue") is True
+            if queue:
+                first.pop("queue")
             claims = claim_for(settings, first, origin, int(wall_clock()))
             if claims.profile_id not in manifest:
                 raise AdmissionError("profile_unavailable")
-            lease = await admission.take(claims, int(wall_clock()))
+            lease = await admission.take(claims, int(wall_clock()), queue=queue, current=monotonic_clock())
             pending_auth.discard(websocket)
+            limiter = RateLimit(settings)
+
+            async def renew(message):
+                fresh = claim_for(settings, message, origin, int(wall_clock()))
+                await admission.renew(lease, fresh, int(wall_clock()))
+                await send({"type": "renewed", "sessionId": fresh.session_id,
+                            **lease_status(lease, int(wall_clock()))})
+
+            previous, last_estimate = None, 0
+            while lease.state == "queued":
+                position = await admission.advance(lease, int(wall_clock()), monotonic_clock())
+                if not position:
+                    break
+                if position != previous or monotonic_clock() - last_estimate >= 5:
+                    last_estimate = monotonic_clock()
+                    estimate = admission.estimates(last_estimate)[claims.session_id]
+                    await send({"type": "queued", "estimateSeconds": estimate, "position": position, "sessionId": claims.session_id,
+                                **lease_status(lease, int(wall_clock()))})
+                    previous = position
+                try:
+                    text = await asyncio.wait_for(receive_text(websocket), .5)
+                except asyncio.TimeoutError:
+                    continue
+                limiter.accept(text)
+                message = parse_message(text)
+                if message.get("type") != "renew":
+                    raise AdmissionError("protocol_error")
+                await renew(message)
             profile = REGISTRY[claims.profile_id]
             prepared = warm.take(profile.id, claims.session_id)
             lease.warm = prepared is not None
@@ -320,7 +447,6 @@ def create_app(settings=None, *, runtime_factory=None, wall_clock=time.time, mon
             now = monotonic_clock()
             lease.state = "active"
             lease.started = lease.last_activity = now
-            limiter = RateLimit(settings)
             await send({"type": "ready", "sessionId": claims.session_id, "documentUri": policy.document.uri,
                         "profileId": claims.profile_id, "limits": {"maxDocumentBytes": MAX_DOCUMENT_BYTES,
                             "maxMessageBytes": MAX_MESSAGE_BYTES, "idleSeconds": settings.idle_seconds},
@@ -332,10 +458,7 @@ def create_app(settings=None, *, runtime_factory=None, wall_clock=time.time, mon
                     limiter.accept(text)
                     message = parse_message(text)
                     if message.get("type") == "renew":
-                        fresh = claim_for(settings, message, origin, int(wall_clock()))
-                        await admission.renew(lease, fresh, int(wall_clock()))
-                        await send({"type": "renewed", "sessionId": fresh.session_id,
-                                    **lease_status(lease, int(wall_clock()))})
+                        await renew(message)
                         continue
                     forwarded, reply = policy.from_client(message, monotonic_clock())
                     if message.get("method") in FEATURES | {"textDocument/didOpen", "textDocument/didChange", "textDocument/didClose"}:
@@ -359,6 +482,8 @@ def create_app(settings=None, *, runtime_factory=None, wall_clock=time.time, mon
             async def deadline_loop():
                 while True:
                     await asyncio.sleep(0.25)
+                    if lease.reclaimed:
+                        raise AdmissionError("reclaimed")
                     if int(wall_clock()) >= lease.authorized_until:
                         raise AdmissionError("authorization_expired")
                     current = monotonic_clock()
@@ -387,23 +512,26 @@ def create_app(settings=None, *, runtime_factory=None, wall_clock=time.time, mon
         except (RuntimeUnavailable, asyncio.TimeoutError, OSError, RuntimeError):
             await unavailable("analysis_unavailable", 1011)
         finally:
-            if lease is not None:
-                lease.state = "closing"
-            for task in tasks:
-                task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            if engine is not None:
-                try:
-                    clean = await engine.close()
-                except Exception:
-                    clean = False
-                engines.discard(engine)
-            if lease is not None:
-                await admission.release(lease, clean)
-                warm.capacity_changed.set()
-            connections.discard(websocket)
-            pending_auth.discard(websocket)
+            # Client teardown can cancel the ASGI scope at any await. Keep
+            # the memory reservation until worker destruction is confirmed.
+            with CancelScope(shield=True):
+                if lease is not None:
+                    lease.state = "closing"
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                if engine is not None:
+                    try:
+                        clean = await engine.close()
+                    except Exception:
+                        clean = False
+                    engines.discard(engine)
+                if lease is not None:
+                    await admission.release(lease, clean)
+                    warm.capacity_changed.set()
+                connections.discard(websocket)
+                pending_auth.discard(websocket)
             with suppress(Exception):
                 await websocket.close(code=1000)
 

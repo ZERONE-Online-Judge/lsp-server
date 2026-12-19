@@ -20,6 +20,9 @@ class Settings(BaseSettings):
     container_runtime: Literal["runsc", "runc"] = "runsc"
     docker_binary: str = "/usr/bin/docker"
     max_sessions: int = Field(default=8, ge=1, le=128)
+    max_waiting: int = Field(default=64, ge=0, le=128)
+    max_wait_seconds: int = Field(default=300, ge=10, le=900)
+    reclaim_idle_seconds: int = Field(default=60, ge=60, le=600)
     max_pending_auth: int = Field(default=16, ge=1, le=128)
     max_account_sessions: int = Field(default=2, ge=1, le=8)
     max_reserved_memory_mb: int = Field(default=8192, ge=512, le=131072)
