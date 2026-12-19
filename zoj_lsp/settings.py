@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     max_pending_auth: int = Field(default=16, ge=1, le=128)
     max_account_sessions: int = Field(default=2, ge=1, le=8)
     max_reserved_memory_mb: int = Field(default=8192, ge=512, le=131072)
+    combined_memory_mb: int = Field(default=0, ge=0, le=131072)
     warm_engines: dict[str, int] = Field(default_factory=dict)
     warm_profiles: dict[str, int] = Field(default_factory=dict)
     max_warm_memory_mb: int = Field(default=0, ge=0, le=65536)
@@ -37,6 +38,9 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_settings(self):
+        if self.combined_memory_mb and self.combined_memory_mb < max(
+                self.max_reserved_memory_mb, self.max_warm_memory_mb):
+            raise ValueError("Combined memory must cover each individual reserve")
         if self.warm_profiles and self.warm_engines:
             raise ValueError("Choose either warm engines or legacy warm profiles")
         if set(self.issuer_keys) - {"contest", "problems"} or set(self.issuer_origins) - {"contest", "problems"}:

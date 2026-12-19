@@ -159,7 +159,11 @@ def create_app(settings=None, *, runtime_factory=None, wall_clock=time.time, mon
     settings = settings or Settings()
     admission = Admission(settings)
     manifest = load_manifest(settings.manifest_path) if settings.enabled else {}
-    warm = WarmPool(settings, manifest)
+
+    def active_memory():
+        return sum(lease.memory_mb for lease in admission.sessions.values())
+
+    warm = WarmPool(settings, manifest, active_memory)
     connections, pending_auth, engines = set(), set(), set()
 
     @asynccontextmanager
@@ -258,6 +262,10 @@ def create_app(settings=None, *, runtime_factory=None, wall_clock=time.time, mon
             profile = REGISTRY[claims.profile_id]
             prepared = warm.take(profile.id, claims.session_id)
             if prepared is None:
+                # Admission has already charged this lease. Wait until any
+                # idle containers displaced by it are confirmed removed.
+                if settings.combined_memory_mb:
+                    await asyncio.wait_for(warm.make_room(), 10)
                 engine = await app.state.runtime.start(profile, claims.session_id, manifest[claims.profile_id]["image"])
                 policy = PeerPolicy(profile, claims.session_id, max_pending=settings.max_pending_requests,
                                     request_timeout=settings.request_timeout_seconds)
@@ -345,6 +353,7 @@ def create_app(settings=None, *, runtime_factory=None, wall_clock=time.time, mon
                 engines.discard(engine)
             if lease is not None:
                 await admission.release(lease, clean)
+                warm.capacity_changed.set()
             connections.discard(websocket)
             pending_auth.discard(websocket)
             with suppress(Exception):

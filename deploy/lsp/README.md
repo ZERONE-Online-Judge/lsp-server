@@ -56,9 +56,10 @@ code are not retained in Docker logs. Actual judging resources are unchanged.
 ### Single-use warm analyzers
 
 Warmup is opt-in. The following 50-session configuration is sized for a
-dedicated 24-vCPU, 88-GiB VM. Budget 54 GiB for active sessions, 25 GiB for
-24 unused analyzers and 3 GiB for the gateway. The remaining space covers
-the OS and runtime overhead. The active memory cap applies even below 50
+dedicated 24-vCPU, 64-GiB VM. The combined limit is 54 GiB for active and
+unused analyzers together. Within it, 24 unused workers can reserve up to
+25 GiB when idle. The gateway has 3 GiB. The remaining space covers the OS
+and runtime overhead. The active memory cap applies even below 50
 connections (36 Java-only or 27 Kotlin-only sessions). Keep account limits
 and the pre-authentication limit separate.
 
@@ -67,6 +68,7 @@ LSP_MAX_SESSIONS=50
 LSP_MAX_PENDING_AUTH=64
 LSP_MAX_ACCOUNT_SESSIONS=2
 LSP_MAX_RESERVED_MEMORY_MB=55296
+LSP_COMBINED_MEMORY_MB=55296
 LSP_WARM_ENGINES={"clangd":8,"pyright":6,"jdtls":5,"kotlin":1,"typescript":1,"roslyn":1,"gopls":1,"rust-analyzer":1}
 LSP_MAX_WARM_MEMORY_MB=25600
 LSP_WARM_PARALLELISM=6
@@ -81,6 +83,12 @@ same engine. The signed profile selects the only document the client sees.
 For process-bound SDKs, only an exact profile is eligible. A miss starts
 the correct SDK immediately and can move an unused slot to that profile.
 Legacy `LSP_WARM_PROFILES` is mutually exclusive with engine pools.
+
+With a combined cap, active leases take precedence. Pause refills when
+space is tight and retire unused workers before starting a cold request.
+Only confirmed removal frees space. A failed cleanup retains the charge.
+The default combined cap of zero keeps separate active and warm budgets.
+Inspect `reservedMiB`, `activeMiB` and `retirements` in warm health data.
 
 Each slot starts a fresh sandbox and checks completion on a built-in document
 before closing that document. A valid ticket and available active quota are

@@ -610,3 +610,60 @@ def test_java_extra_slot_follows_demand_without_evicting_only_jdk():
     assert [s.profile_id for s in pool.slots if s.replacement] == ["java21"]
     assert pool.take("java8", uuid4().hex) is None
     assert [s.replacement for s in pool.slots if s.replacement] == ["java8"]
+
+
+def test_combined_budget_credits_warm_handoff_and_pauses_refill(tmp_path):
+    conf = engine_settings(tmp_path, ("cpp17", "c99"), warm_engines={"clangd": 1},
+                           max_warm_memory_mb=1024, max_reserved_memory_mb=1024, combined_memory_mb=1024)
+    app = create_app(conf, runtime_factory=PoolRuntime, wall_clock=lambda: NOW)
+    with TestClient(app) as client:
+        wait_warm(client, lambda w: w["reservedMiB"] == 1024 and w["ready"])
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as ws:
+            assert auth(ws, token(profile="c99"))["type"] == "ready"
+            warm = client.get("/health").json()["warm"]
+            assert warm["activeMiB"] == 1024 and warm["reservedMiB"] == warm["retirements"] == 0
+            assert len(app.state.runtime.engines) == 1
+        wait_warm(client, lambda w: w["activeMiB"] == 0 and w["ready"] == {"c99": 1})
+        assert app.state.runtime.engines[0].closed
+
+
+def test_combined_budget_retires_idle_before_cold_spawn_and_restores_it(tmp_path):
+    class Runtime(PoolRuntime):
+        async def start(self, profile, sid, image, **kwargs):
+            if self.engines:
+                assert self.engines[-1].closed
+            return await super().start(profile, sid, image, **kwargs)
+
+    conf = engine_settings(tmp_path, ("cpp17", "java21"), warm_engines={"jdtls": 1},
+                           max_warm_memory_mb=1536, max_reserved_memory_mb=1536, combined_memory_mb=1536)
+    app = create_app(conf, runtime_factory=Runtime, wall_clock=lambda: NOW)
+    with TestClient(app) as client:
+        wait_warm(client, lambda w: w["ready"] == {"java21": 1})
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as ws:
+            assert auth(ws, token())["type"] == "ready"
+            warm = client.get("/health").json()["warm"]
+            assert warm["retirements"] == 1 and warm["reservedMiB"] == warm["failures"] == 0
+        wait_warm(client, lambda w: w["ready"] == {"java21": 1})
+        assert [e.seed for e in app.state.runtime.engines] == ["java21", "cpp17", "java21"]
+
+
+def test_combined_budget_rejects_cold_spawn_when_retirement_unconfirmed(tmp_path):
+    class Runtime(PoolRuntime):
+        async def start(self, *args, **kwargs):
+            engine = await super().start(*args, **kwargs)
+
+            async def unconfirmed():
+                return False
+
+            engine.close = unconfirmed
+            return engine
+
+    conf = engine_settings(tmp_path, ("cpp17", "java21"), warm_engines={"jdtls": 1},
+                           max_warm_memory_mb=1536, max_reserved_memory_mb=1536, combined_memory_mb=1536)
+    app = create_app(conf, runtime_factory=Runtime, wall_clock=lambda: NOW)
+    with TestClient(app) as client:
+        wait_warm(client, lambda w: w["ready"] == {"java21": 1})
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as ws:
+            assert auth(ws, token())["reason"] == "analysis_unavailable"
+        wait_warm(client, lambda w: w["reservedMiB"] == 1536 and w["cleanupPending"] == 1)
+        assert len(app.state.runtime.engines) == 1

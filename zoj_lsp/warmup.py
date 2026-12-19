@@ -75,6 +75,13 @@ class Slot:
     peers: tuple[str, ...] = ()
     replacement: str | None = None
     last_used: int = 0
+    reserved: bool = False
+    retiring: bool = False
+    probe: asyncio.Task | None = None
+
+    @property
+    def memory_mb(self):
+        return REGISTRY[self.profile_id].memory_mb if self.reserved else 0
 
 
 # SDKs tied to process startup rotate their initial versions, then follow demand.
@@ -88,7 +95,10 @@ SEEDS = {
 
 
 class WarmPool:
-    def __init__(self, settings, manifest):
+    def __init__(self, settings, manifest, active_memory=lambda: 0):
+        self.active_memory = active_memory
+        self.capacity_changed = asyncio.Event()
+        self.retirements = 0
         self.settings, self.manifest = settings, manifest
         self.slots = []
         self.tasks = []
@@ -134,7 +144,7 @@ class WarmPool:
         group = self.by_engine.get(family, [])
         candidates = sorted(group or self.slots, key=lambda s: s.profile_id != profile_id)
         for slot in candidates:
-            if not slot.ready or slot.replacement or (
+            if not slot.ready or slot.retiring or slot.replacement or (
                     slot.profile_id != profile_id and profile_id not in slot.peers):
                 continue
             engine, policy, result = slot.ready
@@ -143,6 +153,8 @@ class WarmPool:
                 continue
             policy.bind_prepared(session_id, result, profile_id)
             slot.ready = None
+            slot.reserved = False  # admission now owns the same reservation
+            self.capacity_changed.set()
             slot.profile_id = profile_id
             slot.last_used = self.hits + self.misses + 1
             slot.wake.set()
@@ -153,7 +165,7 @@ class WarmPool:
         self.engine_misses[family] += 1
         # A running JVM cannot change JDK. Let this request start cold and
         # replace one unused worker for the next request. Never evict a lease.
-        idle = [s for s in group if s.ready and not s.replacement and not s.peers]
+        idle = [s for s in group if s.ready and not s.retiring and not s.replacement and not s.peers]
         planned = Counter(s.replacement or s.profile_id for s in group if not s.blocked)
         # Keep one worker per represented SDK if possible. Surplus workers
         # can follow repeated misses while the first replacement is starting.
@@ -165,16 +177,47 @@ class WarmPool:
             slot.wake.set()
         return None
 
+    def _excess(self, extra=0):
+        cap = self.settings.combined_memory_mb
+        if not cap:
+            return 0
+        return max(0, self.active_memory() + sum(s.memory_mb for s in self.slots) + extra - cap)
+
+    async def make_room(self):
+        # Multiple simultaneous misses see the same admitted leases. Charge
+        # retiring workers until cleanup succeeds, but never evict them twice.
+        while excess := self._excess():
+            if self.stopping:
+                raise RuntimeUnavailable("Pool stopping")
+            required = excess - sum(s.memory_mb for s in self.slots if s.retiring)
+            eligible = [s for s in self.slots if s.reserved and not s.retiring and not s.blocked]
+            for slot in sorted(eligible, key=lambda s: (s.ready is not None, s.last_used, -s.memory_mb)):
+                if required <= 0:
+                    break
+                required -= slot.memory_mb
+                slot.retiring = True
+                self.retirements += 1
+                slot.wake.set()
+                if slot.probe is not None:
+                    slot.probe.cancel()
+            if required > 0:
+                raise RuntimeUnavailable("Insufficient confirmed analysis capacity")
+            self.capacity_changed.clear()
+            await self.capacity_changed.wait()
+
     def status(self):
-        ready = [s for s in self.slots if s.ready and not s.replacement and s.ready[0].alive]
+        ready = [s for s in self.slots if s.ready and not s.retiring and not s.replacement and s.ready[0].alive]
         return {"ready": dict(Counter(s.profile_id for s in ready)),
                 "engineReady": dict(Counter(REGISTRY[s.profile_id].engine for s in ready)),
+                "reservedMiB": sum(s.memory_mb for s in self.slots),
+                "activeMiB": self.active_memory(), "retirements": self.retirements,
                 "engineHits": dict(self.engine_hits), "engineMisses": dict(self.engine_misses),
                 "hits": self.hits, "misses": self.misses, "failures": self.failures,
                 "cleanupPending": sum(s.blocked for s in self.slots)}
 
     async def stop(self):
         self.stopping = True
+        self.capacity_changed.set()
         for slot in self.slots:
             slot.wake.set()
         for task in self.preparing:
@@ -183,15 +226,22 @@ class WarmPool:
 
     async def _maintain(self, slot, runtime):
         delay = 5
-        while not self.stopping:
+        while not self.stopping and not slot.blocked:
             profile = REGISTRY[slot.profile_id]
             image = self.manifest[slot.profile_id]["image"]
             engine = None
             slot.wake.clear()
+            if self._excess(profile.memory_mb):
+                self.capacity_changed.clear()
+                await self.capacity_changed.wait()
+                continue
             try:
                 async with self.parallel:
                     if self.stopping:
                         return
+                    if self._excess(profile.memory_mb):
+                        continue
+                    slot.reserved = True
                     sid = uuid4().hex
                     policy = PeerPolicy(profile, sid, max_pending=self.settings.max_pending_requests,
                                         request_timeout=self.settings.request_timeout_seconds, peers=slot.peers)
@@ -201,16 +251,23 @@ class WarmPool:
                         engine = await runtime.start(profile, sid, image)
                     if self.stopping:
                         return
-                    task = asyncio.create_task(prime(engine, policy))
+                    if slot.retiring:
+                        continue
+                    task = slot.probe = asyncio.create_task(prime(engine, policy))
                     self.preparing.add(task)
                     try:
                         result = await asyncio.wait_for(task, 75)
                     except asyncio.CancelledError:
                         if self.stopping:
                             return
+                        if slot.retiring:
+                            continue
                         raise
                     finally:
+                        slot.probe = None
                         self.preparing.discard(task)
+                if slot.retiring:
+                    continue
                 slot.ready = (engine, policy, result)
                 while not slot.wake.is_set() and engine.alive:
                     try:
@@ -221,7 +278,7 @@ class WarmPool:
                     engine = None
                     delay = 5
                     continue
-                if not self.stopping and not slot.replacement:
+                if not self.stopping and not slot.replacement and not slot.retiring:
                     raise RuntimeUnavailable("Prepared analyzer exited")
             except (ProtocolError, OSError, asyncio.TimeoutError, RuntimeError) as error:
                 self.failures += 1
@@ -233,8 +290,15 @@ class WarmPool:
                         slot.blocked = not await engine.close()
                     except (OSError, RuntimeError, asyncio.TimeoutError):
                         slot.blocked = True
+                if slot.reserved:
+                    slot.reserved = slot.blocked
+                    self.capacity_changed.set()
+                retired, slot.retiring = slot.retiring, False
             if self.stopping or slot.blocked:
                 return  # Never replace a container whose removal could not be confirmed.
+            if retired and not slot.replacement:
+                delay = 5
+                continue
             if slot.replacement:
                 slot.profile_id, slot.replacement = slot.replacement, None
                 delay = 5
