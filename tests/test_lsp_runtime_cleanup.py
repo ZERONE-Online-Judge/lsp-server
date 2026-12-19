@@ -234,3 +234,23 @@ def test_removal_deadline_also_bounds_a_stalled_metadata_read(monkeypatch):
     with pytest.raises(RuntimeUnavailable, match="cleanup could not be confirmed"):
         run(fake)
     assert cancelled == [True]
+
+
+def test_early_cleanup_waits_for_docker_registration_before_owned_removal():
+    async def run():
+        session = runtime_module.ContainerSession.__new__(runtime_module.ContainerSession)
+        session.process = SimpleNamespace(returncode=None)
+        session.name = NAME
+        states = [None, b"created\n", b"running\n"]
+
+        async def command(*args, **kwargs):
+            assert args[-1] == NAME and kwargs["missing_ok"]
+            return states.pop(0)
+
+        session.runtime = SimpleNamespace(command=command)
+        await session._wait_for_registration()
+        assert states == []
+        session.process.returncode = 1
+        await session._wait_for_registration()
+
+    asyncio.run(run())

@@ -215,6 +215,7 @@ class ContainerSession:
         self.write_lock = asyncio.Lock()
         self.close_lock = asyncio.Lock()
         self.closed = False
+        self.observed = False
         self.stderr_task = asyncio.create_task(self._discard_stderr())
 
     @property
@@ -229,7 +230,9 @@ class ContainerSession:
 
     async def read(self):
         try:
-            return await read_frame(self.process.stdout)
+            message = await read_frame(self.process.stdout)
+            self.observed = True
+            return message
         except ProtocolError as error:
             # An analyzer killed by its resource limit ends this byte stream.
             # It is an unavailable analysis service, not a browser violation.
@@ -246,6 +249,16 @@ class ContainerSession:
             except (OSError, asyncio.TimeoutError) as error:
                 raise RuntimeUnavailable("Language process stopped accepting messages") from error
 
+    async def _wait_for_registration(self):
+        # docker run can exist before Docker has registered its name. Until
+        # then an empty inspect result cannot prove the worker is gone.
+        while self.process.returncode is None:
+            state = await self.runtime.command("inspect", "--type=container", "--format",
+                                               "{{.State.Status}}", self.name, missing_ok=True)
+            if state and state.strip() in (b"running", b"exited", b"dead"):
+                return
+            await asyncio.sleep(.05)
+
     async def close(self):
         # Remove only this exact, labelled analysis container. Removing an
         # analyzer is unrelated to (and cannot cancel) a judge assignment.
@@ -254,6 +267,8 @@ class ContainerSession:
                 return True
             clean = False
             try:
+                if not self.observed:
+                    await asyncio.wait_for(self._wait_for_registration(), 6)
                 await self.runtime.remove_owned(self.name)
                 clean = True
                 self.closed = True

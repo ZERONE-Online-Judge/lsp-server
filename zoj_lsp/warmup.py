@@ -191,7 +191,7 @@ class WarmPool:
                 raise RuntimeUnavailable("Pool stopping")
             required = excess - sum(s.memory_mb for s in self.slots if s.retiring)
             eligible = [s for s in self.slots if s.reserved and not s.retiring and not s.blocked]
-            for slot in sorted(eligible, key=lambda s: (s.ready is not None, s.last_used, -s.memory_mb)):
+            for slot in sorted(eligible, key=lambda s: (s.ready is None, s.last_used, -s.memory_mb)):
                 if required <= 0:
                     break
                 required -= slot.memory_mb
@@ -277,6 +277,10 @@ class WarmPool:
                 if slot.ready is None:  # taken by one authenticated connection
                     engine = None
                     delay = 5
+                    # Let a burst of authenticated leases settle before
+                    # spawning replacements that may immediately be retired.
+                    if self.settings.combined_memory_mb:
+                        await asyncio.sleep(.75)
                     continue
                 if not self.stopping and not slot.replacement and not slot.retiring:
                     raise RuntimeUnavailable("Prepared analyzer exited")

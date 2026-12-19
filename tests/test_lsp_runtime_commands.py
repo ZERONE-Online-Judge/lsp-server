@@ -217,6 +217,10 @@ def test_all_clients_use_clean_go_environment_without_changing_analyzers(monkeyp
         async def remove_owned(name):
             return None
         runtime.remove_owned = remove_owned
+        async def registered(*args, **kwargs):
+            assert args[0] == "inspect" and args[-1] in {s.name for s in sessions}
+            return b"running"
+        runtime.command = registered
         for session in sessions:
             assert await session.close() is True
     asyncio.run(run())
