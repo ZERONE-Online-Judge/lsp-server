@@ -163,10 +163,21 @@ class PeerPolicy:
     def __init__(self, profile, session_id, *, max_pending=16, request_timeout=15):
         self.profile = profile
         self.document = Document(profile.uri(session_id), profile.language_id)
+        self.server_uri = self.document.uri
+        self.prepared_result = None
         self.root_uri = self.document.uri.rsplit("/", 1)[0]
         self.max_pending, self.request_timeout = max_pending, request_timeout
         self.pending, self.client_ids, self.completions = {}, {}, {}
         self.sequence, self.initializing, self.initialized, self.sync_kind = 0, False, False, 2
+
+    def bind_prepared(self, session_id, result):
+        """Hand off a pristine engine once. Keep its workspace and request IDs private."""
+        require(self.prepared_result is None and self.initialized and not self.pending
+                and not self.document.opened and self.document.version == 0)
+        self.document = Document(self.profile.uri(session_id), self.profile.language_id)
+        self.completions.clear()
+        self.initializing = self.initialized = False
+        self.prepared_result = result
 
     @staticmethod
     def key(value):
@@ -195,6 +206,10 @@ class PeerPolicy:
             require(not self.initializing and not self.initialized)
             require(isinstance(params, dict))
             self.initializing = True
+            if self.prepared_result is not None:
+                require(valid_id(item.get("id")))
+                self.initialized = True
+                return None, {"jsonrpc": "2.0", "id": item["id"], "result": self.prepared_result}
             # No caller-controlled initialization options, files, projects, paths,
             # environment, commands or dynamic registration reach the server.
             trusted = {"processId": None, "rootUri": self.root_uri,
@@ -224,6 +239,8 @@ class PeerPolicy:
         require(self.initialized, "Initialize the language connection first")
         if method == "initialized":
             require("id" not in item)
+            if self.prepared_result is not None:
+                return None, None
             return {"jsonrpc": "2.0", "method": method, "params": {}}, None
         if method == "shutdown":
             return self._request(item, method, None, now), None
@@ -246,6 +263,12 @@ class PeerPolicy:
                 self.document.opened = False
                 self.completions.clear()
                 forwarded = {"textDocument": {"uri": self.document.uri}}
+            doc = forwarded["textDocument"]
+            doc["uri"] = self.server_uri
+            if self.prepared_result is not None and "version" in doc:
+                # The private bootstrap document used version zero.
+                doc["version"] += 1
+                require(integer(doc["version"]))
             return {"jsonrpc": "2.0", "method": method, "params": forwarded}, None
         if method not in FEATURES:
             if "id" in item and valid_id(item["id"]):
@@ -259,7 +282,7 @@ class PeerPolicy:
         else:
             require(isinstance(params.get("textDocument"), dict)
                     and params["textDocument"].get("uri") == self.document.uri, "Document identity mismatch")
-            forwarded = {"textDocument": {"uri": self.document.uri}}
+            forwarded = {"textDocument": {"uri": self.server_uri}}
             if method in POSITION_METHODS:
                 self.document.offset(self.document.text, params.get("position"))
                 forwarded["position"] = deepcopy(params["position"])
@@ -284,9 +307,10 @@ class PeerPolicy:
             return [clean for child in value if (clean := self._sanitize(child, depth + 1)) is not None]
         if isinstance(value, dict):
             for key in ("uri", "targetUri"):
-                if key in value and value[key] != self.document.uri:
+                if key in value and value[key] != self.server_uri:
                     return None
-            return {key: self._sanitize(child, depth + 1) for key, child in value.items()
+            return {key: self.document.uri if key in {"uri", "targetUri"} else self._sanitize(child, depth + 1)
+                    for key, child in value.items()
                     if key not in {"command", "codeDescription"}}
         return value
 
@@ -321,11 +345,13 @@ class PeerPolicy:
                 return None, {"jsonrpc": "2.0", "id": item["id"], "result": result}
             if method == "textDocument/publishDiagnostics":
                 if (not self.document.opened or not isinstance(params, dict)
-                        or params.get("uri") != self.document.uri
-                        or not integer(params.get("version")) or params["version"] != self.document.version):
+                        or params.get("uri") != self.server_uri
+                        or not integer(params.get("version"))
+                        or params["version"] != self.document.version + int(self.prepared_result is not None)):
                     return None, None
                 require(isinstance(params.get("diagnostics"), list) and len(params["diagnostics"]) <= 500)
-                return {"jsonrpc": "2.0", "method": method, "params": self._sanitize(params)}, None
+                return {"jsonrpc": "2.0", "method": method, "params": self._sanitize(
+                    dict(params, version=self.document.version))}, None
             # No unsolicited server operations, filesystem reads, task commands,
             # source-containing logs, progress floods or edits reach the browser.
             return None, None

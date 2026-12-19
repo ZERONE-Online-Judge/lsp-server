@@ -28,7 +28,7 @@ class DockerRuntime:
         self._command_slots = asyncio.Semaphore(2)
 
     async def command(self, *args, missing_ok=False):
-        # The eight long-lived attach clients have their own session bound.
+        # Long-lived attach clients have separate active and warm bounds.
         # Metadata/removal clients must not double that PID burst on close.
         async with self._command_slots:
             return await self._command(*args, missing_ok=missing_ok)
@@ -95,7 +95,11 @@ class DockerRuntime:
             raise RuntimeUnavailable("Invalid container metadata") from error
 
     async def verify_profiles(self, manifest):
+        checked = set()
         for profile_id, item in manifest.items():
+            identity = (item["image"], item["engine"])
+            if identity in checked:
+                continue
             raw = await self.command("image", "inspect", item["image"])
             try:
                 image = json.loads(raw)[0]
@@ -104,6 +108,7 @@ class DockerRuntime:
                 if (not identity_matches or labels.get("kr.zoj.lsp.engine") != item["engine"]
                         or labels.get("kr.zoj.lsp.catalog-digest") != CATALOG_DIGEST):
                     raise RuntimeUnavailable("Language image attestation mismatch")
+                checked.add(identity)
             except (ValueError, TypeError, IndexError, KeyError) as error:
                 raise RuntimeUnavailable("Language image attestation mismatch") from error
 
@@ -206,6 +211,10 @@ class ContainerSession:
         self.close_lock = asyncio.Lock()
         self.closed = False
         self.stderr_task = asyncio.create_task(self._discard_stderr())
+
+    @property
+    def alive(self):
+        return not self.closed and self.process.returncode is None and not self.process.stdout.at_eof()
 
     async def _discard_stderr(self):
         # Compiler/LS stderr can contain the source. It is neither retained nor

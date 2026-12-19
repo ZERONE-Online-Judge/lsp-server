@@ -19,6 +19,7 @@ from .protocol import FEATURES, MAX_DOCUMENT_BYTES, MAX_MESSAGE_BYTES, PeerPolic
 from .replay import ReplayError, ReplayLedger
 from .runtime import DockerRuntime, RuntimeUnavailable
 from .settings import Settings
+from .warmup import WarmPool
 
 
 class AdmissionError(RuntimeError):
@@ -158,6 +159,7 @@ def create_app(settings=None, *, runtime_factory=None, wall_clock=time.time, mon
     settings = settings or Settings()
     admission = Admission(settings)
     manifest = load_manifest(settings.manifest_path) if settings.enabled else {}
+    warm = WarmPool(settings, manifest)
     connections, pending_auth, engines = set(), set(), set()
 
     @asynccontextmanager
@@ -178,11 +180,13 @@ def create_app(settings=None, *, runtime_factory=None, wall_clock=time.time, mon
             if settings.enabled:
                 await runtime.verify_profiles(manifest)
                 await runtime.reap_owned()
+                warm.start(runtime)
             app.state.available = True
             try:
                 yield
             finally:
                 app.state.available = False
+                await warm.stop()
                 for connection in list(connections):
                     with suppress(Exception):
                         await connection.close(code=1012)
@@ -205,7 +209,8 @@ def create_app(settings=None, *, runtime_factory=None, wall_clock=time.time, mon
         return {"service": "zoj-lsp", "status": "ok" if app.state.available else "starting",
                 "enabled": settings.enabled, "qualifiedProfiles": len(manifest),
                 "activeSessions": len(admission.sessions),
-                "cleanupPending": len(admission.retained_after_cleanup_failure)}
+                "cleanupPending": len(admission.retained_after_cleanup_failure) + sum(s.blocked for s in warm.slots),
+                **({"warm": warm.status()} if warm.slots else {})}
 
     @app.get("/lsp/capabilities")
     async def capabilities():
@@ -251,11 +256,15 @@ def create_app(settings=None, *, runtime_factory=None, wall_clock=time.time, mon
             lease = await admission.take(claims, int(wall_clock()))
             pending_auth.discard(websocket)
             profile = REGISTRY[claims.profile_id]
-            engine = await app.state.runtime.start(profile, claims.session_id, manifest[claims.profile_id]["image"])
+            prepared = warm.take(profile.id, claims.session_id)
+            if prepared is None:
+                engine = await app.state.runtime.start(profile, claims.session_id, manifest[claims.profile_id]["image"])
+                policy = PeerPolicy(profile, claims.session_id, max_pending=settings.max_pending_requests,
+                                    request_timeout=settings.request_timeout_seconds)
+            else:
+                engine, policy = prepared
             engines.add(engine)
             now = monotonic_clock()
-            policy = PeerPolicy(profile, claims.session_id, max_pending=settings.max_pending_requests,
-                                request_timeout=settings.request_timeout_seconds)
             activity = [now]
             limiter = RateLimit(settings)
             await send({"type": "ready", "sessionId": claims.session_id, "documentUri": policy.document.uri,

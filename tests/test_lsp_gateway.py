@@ -385,3 +385,118 @@ def test_nonce_persistence_failure_cannot_grant_or_start_a_language_process(tmp_
         with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as websocket:
             assert auth(websocket, token()) == {"type": "unavailable", "reason": "persistence_unavailable"}
         assert not app.state.runtime.engines and not app.state.admission.sessions
+
+
+class WarmEngine(FakeEngine):
+    alive = True
+
+    async def send(self, message):
+        await super().send(message)
+        if message.get("method") == "textDocument/completion":
+            await self.queue.put({"jsonrpc": "2.0", "id": message["id"], "result": [{"label": "size"}]})
+
+
+class WarmRuntime(FakeRuntime):
+    async def start(self, profile, sid, image):
+        engine = WarmEngine()
+        self.engines.append(engine)
+        return engine
+
+
+def wait_warm(client, expect):
+    deadline = time.monotonic() + 3
+    while True:
+        health = client.get("/health").json()
+        if expect(health["warm"]):
+            return health
+        assert time.monotonic() < deadline, health
+        time.sleep(.01)
+
+
+def test_warm_handoff_preserves_public_uri_and_destroys_used_engine(tmp_path):
+    conf = settings(tmp_path, warm_profiles={"cpp17": 1}, max_warm_memory_mb=1024, max_sessions=1)
+    app = create_app(conf, runtime_factory=WarmRuntime, wall_clock=lambda: NOW)
+    with TestClient(app) as client:
+        wait_warm(client, lambda x: x["ready"] == {"cpp17": 1})
+        first = app.state.runtime.engines[0]
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as ws:
+            sid = uuid4().hex
+            ready = auth(ws, token(sid=sid))
+            uri = ready["documentUri"]
+            assert sid in uri
+            ws.send_json({"jsonrpc": "2.0", "id": 123, "method": "initialize"})
+            assert ws.receive_json()["id"] == 123
+            ws.send_json({"jsonrpc": "2.0", "method": "initialized"})
+            ws.send_json({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                "textDocument": {"uri": uri, "version": 0, "languageId": "cpp", "text": "int private_symbol;"}}})
+            assert ws.receive_json()["params"] == {"uri": uri, "version": 0, "diagnostics": []}
+            assert first.sent[-1]["params"]["textDocument"]["uri"] != uri
+            assert first.sent[-1]["params"]["textDocument"]["version"] == 1
+            methods = [msg["method"] for msg in first.sent]
+            assert methods.count("initialize") == methods.count("initialized") == 1
+            assert methods.count("textDocument/didOpen") == 2
+            wait_warm(client, lambda x: x["hits"] == 1 and x["ready"] == {"cpp17": 1})
+            with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as extra:
+                assert auth(extra, token())["reason"] == "capacity"
+        wait_for_confirmed_cleanup(client, first)
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as ws:
+            assert auth(ws, token())["type"] == "ready"
+            assert "private_symbol" not in json.dumps(app.state.runtime.engines[1].sent)
+        assert client.get("/health").json()["warm"]["hits"] == 2
+    assert all(e.closed for e in app.state.runtime.engines)
+
+
+def test_warmup_requires_qualified_profile_and_separate_budget(tmp_path):
+    with pytest.raises(ValueError, match="qualified"):
+        create_app(settings(tmp_path, warm_profiles={"cpp20": 1}, max_warm_memory_mb=1024))
+    with pytest.raises(ValueError, match="reserve"):
+        create_app(settings(tmp_path, warm_profiles={"cpp17": 2}, max_warm_memory_mb=1024))
+
+
+def test_closed_prepared_engine_falls_back_and_is_cleaned(tmp_path):
+    conf = settings(tmp_path, warm_profiles={"cpp17": 1}, max_warm_memory_mb=1024)
+    app = create_app(conf, runtime_factory=WarmRuntime, wall_clock=lambda: NOW)
+    with TestClient(app) as client:
+        wait_warm(client, lambda x: bool(x["ready"]))
+        first = app.state.runtime.engines[0]
+        first.alive = False
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as ws:
+            assert auth(ws, token())["type"] == "ready"
+            assert client.get("/health").json()["warm"]["misses"] == 1
+    assert first.closed
+
+
+def test_warmup_failure_keeps_unclean_slot_blocked_and_allows_cold_start(tmp_path):
+    class BrokenEngine(WarmEngine):
+        async def read(self):
+            raise OSError("unavailable")
+
+        async def close(self):
+            return False
+
+    class Runtime(WarmRuntime):
+        async def start(self, profile, sid, image):
+            if self.engines:
+                return await super().start(profile, sid, image)
+            engine = BrokenEngine()
+            self.engines.append(engine)
+            return engine
+
+    conf = settings(tmp_path, warm_profiles={"cpp17": 1}, max_warm_memory_mb=1024)
+    app = create_app(conf, runtime_factory=Runtime, wall_clock=lambda: NOW)
+    with TestClient(app) as client:
+        h = wait_warm(client, lambda x: x["cleanupPending"] == 1)
+        assert h["cleanupPending"] == h["warm"]["failures"] == 1
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as ws:
+            assert auth(ws, token())["type"] == "ready"
+            assert len(app.state.runtime.engines) == 2
+            assert client.get("/health").json()["warm"]["misses"] == 1
+
+
+def test_warmup_cancellation_closes_unready_analyzer(tmp_path):
+    conf = settings(tmp_path, warm_profiles={"cpp17": 1}, max_warm_memory_mb=1024)
+    app = create_app(conf, runtime_factory=FakeRuntime, wall_clock=lambda: NOW)
+    with TestClient(app) as client:
+        assert client.get("/health").json()["warm"]["ready"] == {}
+        assert app.state.runtime.engines
+    assert all(e.closed for e in app.state.runtime.engines)

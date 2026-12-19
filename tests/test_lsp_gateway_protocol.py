@@ -237,3 +237,34 @@ def test_diagnostic_pull_stays_bound_to_document_version():
         'textDocument': {'uri': uri, 'version': 2}, 'contentChanges': [{'text': 'class Main { int x; }'}]}})
     result, _ = policy.from_server({'jsonrpc': '2.0', 'id': request['id'], 'result': {'kind': 'full', 'items': []}})
     assert result['error']['code'] == -32801
+
+
+def test_prepared_analyzer_uses_ticket_uri_and_rejects_stale_diagnostics():
+    from zoj_lsp.profiles import REGISTRY
+    from zoj_lsp.protocol import PeerPolicy, ProtocolError
+    peer = PeerPolicy(REGISTRY['cpp17'], '1' * 32)
+    private = peer.document.uri
+    peer.initialized = True
+    peer.document.version = 0
+    peer.bind_prepared('2' * 32, {"capabilities": {}})
+    with pytest.raises(ProtocolError):
+        peer.bind_prepared('3' * 32, {})
+    public = peer.document.uri
+    def send(method, params, **fields):
+        return peer.from_client(dict(jsonrpc="2.0", method=method, params=params, **fields))
+    send("initialize", {}, id=6)
+    with pytest.raises(ProtocolError):
+        send("initialize", {}, id=7)
+    send("textDocument/didOpen", {"textDocument": dict(uri=public, version=0, languageId="cpp", text="int i;")})
+    def diagnostics(uri, version):
+        return peer.from_server(dict(jsonrpc="2.0", method="textDocument/publishDiagnostics",
+                                     params=dict(uri=uri, version=version, diagnostics=[])))[0]
+    assert diagnostics(private, 0) is None
+    assert diagnostics(public, 1) is None
+    assert diagnostics(private, 1)["params"]["uri"] == public
+    req, _ = send("textDocument/definition", dict(textDocument=dict(uri=public), position=dict(line=0, character=0)), id=9)
+    assert req["params"]["textDocument"]["uri"] == private
+    result, _ = peer.from_server(dict(jsonrpc="2.0", id=req["id"], result=[dict(uri=private), dict(uri="file:///other")]))
+    assert result["result"] == [dict(uri=public)]
+    with pytest.raises(ProtocolError):
+        send("textDocument/didClose", dict(textDocument=dict(uri=private)))

@@ -46,12 +46,31 @@ Compiler children share the same session cgroup, are time/output bounded and
 are killed/reaped on cancellation. Temporary files are removed after a request.
 Unversioned native pushes are never stamped with the latest document version.
 
-The 12GiB VM keeps an 8GiB aggregate reservation limit, eight total sessions and
+Active connections share an 8GiB reservation limit, eight total sessions and
 two per account. Kotlin sessions reserve 2GiB/2 CPUs; Java/C# 1.5GiB/1 CPU;
 JavaScript/TypeScript, Go and Rust 1GiB/1 CPU. Existing C/C++ and Python limits
 remain 1GiB/0.5 CPU and 512MiB/0.5 CPU. Heavy sessions therefore reduce admission
 before exhausting VM memory. Engine stdout logging is disabled; diagnostics and
 code are not retained in Docker logs. Actual judging resources are unchanged.
+
+### Single-use warm analyzers
+
+Warmup is opt-in. On a 20 GiB VM with a 1 GiB gateway and 256 gateway PIDs,
+the following profile mix reserves up to 8 GiB in addition to active sessions.
+
+```dotenv
+LSP_WARM_PROFILES={"cpp17":1,"python313":1,"java21":1,"kotlin24":1,"cpp20":1,"python311":1,"pypy3":1,"c99":1}
+LSP_MAX_WARM_MEMORY_MB=8192
+LSP_WARM_PARALLELISM=2
+```
+
+Each slot starts a fresh sandbox and checks completion on a built-in document
+before closing that document. A valid ticket and available active quota are
+required before the slot is claimed. The public document URI stays bound to
+the ticket. Used analyzers are destroyed and their replacements start empty.
+An unavailable slot falls back to normal on-demand startup. Failed cleanup
+blocks replacement. Inspect the warm counters under `/health` for readiness,
+hits, misses, failures and pending cleanup. Disable with `LSP_WARM_PROFILES={}`.
 
 `profiles.disabled.json` is generated with:
 

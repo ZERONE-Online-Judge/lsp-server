@@ -23,9 +23,9 @@ services:
     restart: unless-stopped
     stop_grace_period: 30s
     cpus: 2
-    mem_limit: 512m
-    memswap_limit: 512m
-    pids_limit: 128
+    mem_limit: 1024m
+    memswap_limit: 1024m
+    pids_limit: 256
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m,uid=10001,gid=10001,mode=0700
     volumes:
