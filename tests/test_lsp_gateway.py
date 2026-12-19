@@ -713,7 +713,7 @@ def test_admin_snapshot_is_private_and_tracks_lifetime_without_credentials(tmp_p
         settings(tmp_path, monitor_secret=SECRET)
 
 
-def test_fifo_waiting_reclaims_oldest_only_after_one_minute(tmp_path):
+def test_fifo_waiting_reclaims_oldest_at_forty_idle_seconds(tmp_path):
     mono = [0.0]
     app = create_app(settings(tmp_path, max_sessions=2, max_waiting=2), runtime_factory=FakeRuntime,
                      wall_clock=lambda: NOW, monotonic_clock=lambda: mono[0])
@@ -727,7 +727,7 @@ def test_fifo_waiting_reclaims_oldest_only_after_one_minute(tmp_path):
         mono[0] = 2
         second, ready = join("second")
         assert ready["type"] == "ready"
-        mono[0] = 59.9
+        mono[0] = 39.999
         head, queued = join("third")
         assert queued["type"] == "queued" and queued["position"] == 1
         assert queued["estimateSeconds"] == 5
@@ -735,7 +735,7 @@ def test_fifo_waiting_reclaims_oldest_only_after_one_minute(tmp_path):
         assert queued["position"] == 2 and len(app.state.runtime.engines) == 2
         assert join("fifth")[1]["reason"] == "capacity"
         assert not app.state.admission.reclaimed
-        mono[0] = 60
+        mono[0] = 40
         assert oldest.receive_json()["reason"] == "reclaimed"
         assert head.receive_json()["type"] == "ready"
         assert tail.receive_json()["position"] == 1
@@ -769,3 +769,24 @@ def test_waiting_renewal_disconnect_timeout_and_replay(tmp_path):
             mono[0] = 90
             assert ws.receive_json()["reason"] == "queue_timeout"
         assert not app.state.admission.waiting and app.state.admission.reclaimed == 0
+
+
+def test_reclaim_requires_a_waiter_and_updates_eta(tmp_path):
+    mono = [0.0]
+    app = create_app(settings(tmp_path, max_sessions=1, monitor_secret="m" * 40),
+                     runtime_factory=FakeRuntime, wall_clock=lambda: NOW, monotonic_clock=lambda: mono[0])
+    with TestClient(app) as client, client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as first:
+        assert auth(first, token())["type"] == "ready"
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as waiting:
+            waiting.send_json({"type": "authenticate", "ticket": token(subject="other"), "queue": True})
+            eta = waiting.receive_json()
+            assert eta["position"] == 1 and eta["estimateSeconds"] == 45
+        deadline = time.monotonic() + 2
+        while app.state.admission.waiting:
+            assert time.monotonic() < deadline
+            time.sleep(.01)
+        mono[0] = 41
+        time.sleep(.3)
+        data = client.get("/api/internal/admin/lsp", headers={"Authorization": "Bearer " + "m" * 40}).json()["data"]
+        assert data["idle_limit_seconds"] == 120 and data["reclaim_idle_seconds"] == 40
+        assert data["reclaimed"] == 0 and data["sessions"][0]["state"] == "active"
