@@ -218,3 +218,54 @@ def test_standalone_runtime_imports_do_not_require_product_service_packages():
                     dependencies.add(node.module.split(".")[0])
     assert {name for name in dependencies if name.startswith("zoj_")} <= packages
     assert {path.name for path in ROOT.glob("zoj_*") if path.is_dir()} == packages - {"lsp_runtimes"}
+
+
+def test_multi_root_uses_only_qualified_compilers_and_distinct_source_files(tmp_path):
+    from zoj_lsp.server_entrypoint import prepare_roots, workspace_ids
+    sid = "e" * 32
+    keys = ("c11", "cpp14", "cpp23")
+    root, command = prepare_roots("cpp14", sid, keys, base=tmp_path)
+    assert root == tmp_path / sid
+    drivers = sorted({configuration(k)["compiler"] for k in keys})
+    assert "--query-driver=" + ",".join(drivers) in command
+    for key, directory in workspace_ids("cpp14", sid, keys).items():
+        project = tmp_path / directory
+        entry, = json.loads((project / "compile_commands.json").read_text())
+        assert entry["file"] == str(project / REGISTRY[key].source_name)
+        assert [a for a in entry["arguments"] if a.startswith("-std=")] == [
+            a for a in PROFILES[key]["compile"] if a.startswith("-std=")]
+    with pytest.raises(ValueError, match="Incompatible"):
+        workspace_ids("c11", sid, ("c11", "pypy3"))
+    with pytest.raises(ValueError, match="Incompatible"):
+        workspace_ids("java8", sid, ("java8", "java21"))
+
+
+def test_interpreter_configuration_scoped_to_private_folder(tmp_path):
+    from zoj_lsp.protocol import PeerPolicy, ProtocolError
+    keys = ("python311", "python314", "pypy3")
+    policy = PeerPolicy(REGISTRY["python311"], "c" * 32, peers=keys)
+    policy.initialized = True
+    policy.document.version = 0
+    with pytest.raises(ProtocolError):
+        policy.bind_prepared("a" * 32, {}, "python313")
+    policy.bind_prepared("a" * 32, {}, "pypy3")
+    query = [{"section": "python.pythonPath", "scopeUri": f["uri"] + "/Main.py"} for f in policy.folders]
+    _, reply = policy.from_server({"jsonrpc": "2.0", "id": 4, "method": "workspace/configuration",
+                                   "params": {"items": query + [{"section": "python.pythonPath"}]}})
+    assert reply["result"] == [configuration(key)["pythonPath"] for key in (*keys, "pypy3")]
+
+
+def test_engine_mode_rejects_legacy_images_without_layout_marker():
+    runtime = DockerRuntime(Settings(warm_engines={"clangd": 1}), "b" * 32)
+    image = "sha256:" + "f" * 64
+    labels = {"kr.zoj.lsp.engine": "clangd", "kr.zoj.lsp.catalog-digest": CATALOG_DIGEST}
+
+    async def inspect_image(*args):
+        return json.dumps([{"Id": image, "Config": {"Labels": labels}}]).encode()
+
+    runtime.command = inspect_image
+    manifest = {"cpp17": {"engine": "clangd", "image": image}}
+    with pytest.raises(RuntimeUnavailable, match="workspace layout"):
+        asyncio.run(runtime.verify_profiles(manifest))
+    labels["kr.zoj.lsp.pool-layout"] = "v1"
+    asyncio.run(runtime.verify_profiles(manifest))

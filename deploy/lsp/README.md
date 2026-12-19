@@ -46,8 +46,8 @@ Compiler children share the same session cgroup, are time/output bounded and
 are killed/reaped on cancellation. Temporary files are removed after a request.
 Unversioned native pushes are never stamped with the latest document version.
 
-Active connections share an 8GiB reservation limit, eight total sessions and
-two per account. Kotlin sessions reserve 2GiB/2 CPUs; Java/C# 1.5GiB/1 CPU;
+The conservative defaults allow eight active sessions, 8 GiB of reservations
+and two sessions per account. Kotlin sessions reserve 2GiB/2 CPUs; Java/C# 1.5GiB/1 CPU;
 JavaScript/TypeScript, Go and Rust 1GiB/1 CPU. Existing C/C++ and Python limits
 remain 1GiB/0.5 CPU and 512MiB/0.5 CPU. Heavy sessions therefore reduce admission
 before exhausting VM memory. Engine stdout logging is disabled; diagnostics and
@@ -55,14 +55,32 @@ code are not retained in Docker logs. Actual judging resources are unchanged.
 
 ### Single-use warm analyzers
 
-Warmup is opt-in. On a 20 GiB VM with a 1 GiB gateway and 256 gateway PIDs,
-the following profile mix reserves up to 8 GiB in addition to active sessions.
+Warmup is opt-in. The following 50-session configuration is sized for a
+dedicated 24-vCPU, 88-GiB VM. Budget 54 GiB for active sessions, 25 GiB for
+24 unused analyzers and 3 GiB for the gateway. The remaining space covers
+the OS and runtime overhead. The active memory cap applies even below 50
+connections (36 Java-only or 27 Kotlin-only sessions). Keep account limits
+and the pre-authentication limit separate.
 
 ```dotenv
-LSP_WARM_PROFILES={"cpp17":1,"python313":1,"java21":1,"kotlin24":1,"cpp20":1,"python311":1,"pypy3":1,"c99":1}
-LSP_MAX_WARM_MEMORY_MB=8192
-LSP_WARM_PARALLELISM=2
+LSP_MAX_SESSIONS=50
+LSP_MAX_PENDING_AUTH=64
+LSP_MAX_ACCOUNT_SESSIONS=2
+LSP_MAX_RESERVED_MEMORY_MB=55296
+LSP_WARM_ENGINES={"clangd":8,"pyright":6,"jdtls":5,"kotlin":1,"typescript":1,"roslyn":1,"gopls":1,"rust-analyzer":1}
+LSP_MAX_WARM_MEMORY_MB=25600
+LSP_WARM_PARALLELISM=6
 ```
+
+Use a single pinned image and equal resource limits per engine. Rebuild
+clangd and Pyright images with the v1 pool layout and run the dedicated
+qualification with and without `--cross-profile` before activation. Each
+worker creates a separate trusted project for each qualified standard or
+interpreter. Claim the exact seed first, then a compatible project in the
+same engine. The signed profile selects the only document the client sees.
+For process-bound SDKs, only an exact profile is eligible. A miss starts
+the correct SDK immediately and can move an unused slot to that profile.
+Legacy `LSP_WARM_PROFILES` is mutually exclusive with engine pools.
 
 Each slot starts a fresh sandbox and checks completion on a built-in document
 before closing that document. A valid ticket and available active quota are
@@ -70,7 +88,9 @@ required before the slot is claimed. The public document URI stays bound to
 the ticket. Used analyzers are destroyed and their replacements start empty.
 An unavailable slot falls back to normal on-demand startup. Failed cleanup
 blocks replacement. Inspect the warm counters under `/health` for readiness,
-hits, misses, failures and pending cleanup. Disable with `LSP_WARM_PROFILES={}`.
+hits, misses, failures and pending cleanup. Use `engineReady`, `engineHits`
+and `engineMisses` for aggregate counts. The `ready` profile breakdown
+shows the bootstrap choices. Disable with `LSP_WARM_ENGINES={}`.
 
 `profiles.disabled.json` is generated with:
 

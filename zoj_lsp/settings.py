@@ -22,9 +22,10 @@ class Settings(BaseSettings):
     max_pending_auth: int = Field(default=16, ge=1, le=128)
     max_account_sessions: int = Field(default=2, ge=1, le=8)
     max_reserved_memory_mb: int = Field(default=8192, ge=512, le=131072)
+    warm_engines: dict[str, int] = Field(default_factory=dict)
     warm_profiles: dict[str, int] = Field(default_factory=dict)
     max_warm_memory_mb: int = Field(default=0, ge=0, le=65536)
-    warm_parallelism: int = Field(default=2, ge=1, le=4)
+    warm_parallelism: int = Field(default=2, ge=1, le=8)
     max_replay_entries: int = Field(default=4096, ge=8, le=100000)
     idle_seconds: int = Field(default=120, ge=10, le=600)
     max_session_seconds: int = Field(default=1800, ge=60, le=7200)
@@ -36,6 +37,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_settings(self):
+        if self.warm_profiles and self.warm_engines:
+            raise ValueError("Choose either warm engines or legacy warm profiles")
         if set(self.issuer_keys) - {"contest", "problems"} or set(self.issuer_origins) - {"contest", "problems"}:
             raise ValueError("Only Contest and Problems can issue LSP tickets")
         keys = [value.get_secret_value() for value in self.issuer_keys.values()]

@@ -5,7 +5,8 @@ import json
 import re
 import time
 
-from .profiles import server_settings, initialization_options
+from .profiles import REGISTRY, server_settings, initialization_options
+from .server_entrypoint import workspace_ids
 
 MAX_DOCUMENT_BYTES = 1024 * 1024
 MAX_MESSAGE_BYTES = 2 * 1024 * 1024
@@ -160,20 +161,28 @@ class Pending:
 
 class PeerPolicy:
     """All browser input and all language-server output cross this policy."""
-    def __init__(self, profile, session_id, *, max_pending=16, request_timeout=15):
+    def __init__(self, profile, session_id, *, max_pending=16, request_timeout=15, peers=()):
         self.profile = profile
         self.document = Document(profile.uri(session_id), profile.language_id)
         self.server_uri = self.document.uri
         self.prepared_result = None
         self.root_uri = self.document.uri.rsplit("/", 1)[0]
+        self.workspaces = workspace_ids(profile.id, session_id, peers)
+        self.folders = [{"uri": REGISTRY[key].uri(sid).rsplit("/", 1)[0],
+                         "name": key if peers else "submission"} for key, sid in self.workspaces.items()]
         self.max_pending, self.request_timeout = max_pending, request_timeout
         self.pending, self.client_ids, self.completions = {}, {}, {}
         self.sequence, self.initializing, self.initialized, self.sync_kind = 0, False, False, 2
 
-    def bind_prepared(self, session_id, result):
+    def bind_prepared(self, session_id, result, profile_id=None):
         """Hand off a pristine engine once. Keep its workspace and request IDs private."""
         require(self.prepared_result is None and self.initialized and not self.pending
                 and not self.document.opened and self.document.version == 0)
+        target = profile_id or self.profile.id
+        require(target in self.workspaces)
+        self.profile = REGISTRY[target]
+        self.server_uri = self.profile.uri(self.workspaces[target])
+        self.root_uri = self.server_uri.rsplit("/", 1)[0]
         self.document = Document(self.profile.uri(session_id), self.profile.language_id)
         self.completions.clear()
         self.initializing = self.initialized = False
@@ -213,7 +222,7 @@ class PeerPolicy:
             # No caller-controlled initialization options, files, projects, paths,
             # environment, commands or dynamic registration reach the server.
             trusted = {"processId": None, "rootUri": self.root_uri,
-                       "workspaceFolders": [{"uri": self.root_uri, "name": "submission"}],
+                       "workspaceFolders": self.folders,
                        "capabilities": {
                            "general": {"positionEncodings": ["utf-16"]}, "offsetEncoding": ["utf-16"],
                            "workspace": {"configuration": True, "workspaceFolders": True, "applyEdit": False},
@@ -324,18 +333,25 @@ class PeerPolicy:
                 require(valid_id(item["id"]))
                 if method == "workspace/configuration":
                     require(isinstance(params, dict) and isinstance(params.get("items"), list) and len(params["items"]) <= 32)
-                    settings = server_settings(self.profile.id)
-                    def section(name):
+                    def section(name, scope):
+                        key = self.profile.id
+                        if isinstance(scope, str):
+                            for folder, candidate in zip(self.folders, self.workspaces):
+                                if scope == folder["uri"] or scope.startswith(folder["uri"] + "/"):
+                                    key = candidate
+                                    break
+                        settings = server_settings(key)
                         if name in settings:
                             return settings[name]
                         result = settings
                         for key in name.split("."):
                             result = result.get(key, {}) if isinstance(result, dict) else {}
                         return result
-                    result = [section(i.get("section", "")) if isinstance(i, dict) and isinstance(i.get("section", ""), str) else {}
+                    result = [section(i.get("section", ""), i.get("scopeUri"))
+                              if isinstance(i, dict) and isinstance(i.get("section", ""), str) else {}
                               for i in params["items"]]
                 elif method == "workspace/workspaceFolders":
-                    result = [{"uri": self.root_uri, "name": "submission"}]
+                    result = self.folders
                 elif method == "workspace/diagnostic/refresh":
                     return {"jsonrpc": "2.0", "method": "zoj/diagnosticsRefresh", "params": {}}, {"jsonrpc": "2.0", "id": item["id"], "result": None}
                 elif method == "window/workDoneProgress/create":

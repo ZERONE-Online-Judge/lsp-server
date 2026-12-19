@@ -20,6 +20,8 @@ from zoj_lsp.profiles import IMAGE, REGISTRY, configuration_digest
 from zoj_lsp.protocol import PeerPolicy, parse_message
 from zoj_lsp.runtime import DockerRuntime, RuntimeUnavailable
 from zoj_lsp.settings import Settings
+from zoj_lsp.server_entrypoint import MULTI_ROOT
+from zoj_lsp.warmup import prime
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILES = tuple(REGISTRY)
@@ -128,6 +130,10 @@ class Client:
 
     async def send(self, value):
         forwarded, immediate = self.policy.from_client(parse_message(json.dumps(value)))
+        if (immediate is not None and value["method"] == "initialize" and "result" in immediate
+                and immediate.get("id") in self.pending):
+            self.pending[immediate["id"]].set_result(immediate["result"])
+            return
         if immediate is not None:
             raise RuntimeUnavailable("Fixture was rejected by production peer policy")
         if forwarded is not None:
@@ -171,8 +177,8 @@ class Client:
         await asyncio.gather(self.reader, return_exceptions=True)
 
 
-async def exercise(session, profile, session_id):
-    client = Client(session, PeerPolicy(profile, session_id))
+async def exercise(session, profile, session_id, policy=None):
+    client = Client(session, policy or PeerPolicy(profile, session_id))
     uri = profile.uri(session_id)
     try:
         initialized = await client.request("initialize", {"processId": None, "capabilities": {
@@ -269,9 +275,17 @@ async def exercise(session, profile, session_id):
         await client.close()
 
 
-async def run_trial(runtime, profile_id, image):
+async def run_trial(runtime, profile_id, image, *, cross_profile=False):
     profile, sid = REGISTRY[profile_id], uuid4().hex
-    session = await runtime.start(profile, sid, image)
+    if cross_profile:
+        peers = tuple(k for k, p in REGISTRY.items() if p.engine == profile.engine)
+        if profile.engine not in MULTI_ROOT or len(peers) < 2:
+            raise ValueError("Cross-profile qualification requires a multi-root engine")
+        seed = REGISTRY[peers[0] if profile_id != peers[0] else peers[-1]]
+        policy = PeerPolicy(seed, sid, peers=peers)
+        session = await runtime.start(seed, sid, image, peers=peers)
+    else:
+        session = await runtime.start(profile, sid, image)
     result = {"profileId": profile_id, "image": image, "sessionId": sid, "containerName": session.name,
               "configurationDigest": configuration_digest(profile_id), "passed": False, "cleanupConfirmed": False}
     started = time.monotonic()
@@ -287,7 +301,15 @@ async def run_trial(runtime, profile_id, image):
         result["configuration"] = configuration_evidence(item, profile)
         raw = await runtime.command("exec", "--user", "10001:10001", session.name, "python", "-c", IMAGE_RECEIPT)
         result["imageReceipt"] = image_receipt_evidence(json.loads(raw), profile.engine)
-        result["functional"] = await asyncio.wait_for(exercise(session, profile, sid), 240)
+        if cross_profile:
+            result["seed"] = seed.id
+            initialized = await asyncio.wait_for(prime(session, policy), 75)
+            public = uuid4().hex
+            policy.bind_prepared(public, initialized, profile_id)
+            trial = exercise(session, profile, public, policy)
+        else:
+            trial = exercise(session, profile, sid)
+        result["functional"] = await asyncio.wait_for(trial, 240)
         result["passed"] = True
     except Exception as error:
         # Neither compiler diagnostics, source nor raw daemon output enters a receipt.
@@ -314,7 +336,9 @@ async def execute(images, sdk_image, *, report=None, record=None):
     report.setdefault("instanceId", uuid4().hex)
     record = record or (lambda value: None)
     record(report)
+    cross_profile = report.get("crossProfile", False)
     settings = Settings(env="production", enabled=False, issuer_keys={}, issuer_origins={},
+        warm_engines={k: 1 for k in images} if cross_profile else {},
         container_runtime="runsc", docker_binary="/usr/bin/docker", state_dir=Path("/var/lib/zoj-lsp-qualification"))
     runtime = DockerRuntime(settings, report["instanceId"])
     # No image pulls, daemon changes, VM provisioning or application sessions.
@@ -332,7 +356,7 @@ async def execute(images, sdk_image, *, report=None, record=None):
     for profile in selected:
         report["pendingProfileId"] = profile
         record(report)
-        trial = await run_trial(runtime, profile, images[REGISTRY[profile].engine])
+        trial = await run_trial(runtime, profile, images[REGISTRY[profile].engine], cross_profile=cross_profile)
         report["trials"].append(trial)
         report.pop("pendingProfileId", None)
         record(report)
@@ -372,11 +396,17 @@ def main(argv=None):
     for engine in {item.engine for item in REGISTRY.values()}:
         parser.add_argument("--" + engine + "-image")
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--cross-profile", action="store_true",
+                        help="Prime a different profile before every clangd or Pyright trial")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args(argv)
     images = {engine: value for engine in {item.engine for item in REGISTRY.values()}
               if (value := getattr(args, engine.replace("-", "_") + "_image"))}
     report = plan(images, args.toolchain_image)
+    if args.cross_profile:
+        if set(images) - MULTI_ROOT:
+            parser.error("Cross-profile checks require multi-root engines")
+        report.update(crossProfile=True, maximumFunctionalSeconds=315)
     if args.execute:
         if args.report is None or args.report.exists():
             parser.error("Execution requires a new private report path")

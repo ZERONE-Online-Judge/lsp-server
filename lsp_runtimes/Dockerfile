@@ -6,6 +6,7 @@ USER 0:0
 ARG ENGINE
 ARG TOOLCHAIN_IMAGE
 LABEL kr.zoj.lsp.catalog-digest="f9b6de58b8caffa279232ab5c5f485f193a40a188fbd73a7c9112a072991d7af"
+LABEL kr.zoj.lsp.pool-layout="v1"
 LABEL kr.zoj.lsp.engine="${ENGINE}"
 LABEL kr.zoj.lsp.toolchain-image="${TOOLCHAIN_IMAGE}"
 COPY --chmod=0755 zoj_judge_formats /opt/zoj-lsp/python/zoj_judge_formats

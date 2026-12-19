@@ -9,6 +9,7 @@ from uuid import uuid4
 from zoj_judge_formats.catalog import CATALOG_DIGEST
 
 from .protocol import MAX_MESSAGE_BYTES, ProtocolError, encode_frame, read_frame
+from .server_entrypoint import MULTI_ROOT
 
 LABEL_INSTANCE = "kr.zoj.lsp.instance"
 LABEL_MANAGED = "kr.zoj.lsp.managed"
@@ -25,7 +26,7 @@ class DockerRuntime:
         # This is only the Docker client's environment, never a container env.
         self.environment = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LANG": "C.UTF-8",
                             "GOMAXPROCS": "1"}
-        self._command_slots = asyncio.Semaphore(2)
+        self._command_slots = asyncio.Semaphore(6 if settings.max_sessions >= 32 else 2)
 
     async def command(self, *args, missing_ok=False):
         # Long-lived attach clients have separate active and warm bounds.
@@ -108,6 +109,9 @@ class DockerRuntime:
                 if (not identity_matches or labels.get("kr.zoj.lsp.engine") != item["engine"]
                         or labels.get("kr.zoj.lsp.catalog-digest") != CATALOG_DIGEST):
                     raise RuntimeUnavailable("Language image attestation mismatch")
+                if (item["engine"] in MULTI_ROOT and item["engine"] in self.settings.warm_engines
+                        and labels.get("kr.zoj.lsp.pool-layout") != "v1"):
+                    raise RuntimeUnavailable("Analysis image lacks qualified workspace layout")
                 checked.add(identity)
             except (ValueError, TypeError, IndexError, KeyError) as error:
                 raise RuntimeUnavailable("Language image attestation mismatch") from error
@@ -176,7 +180,7 @@ class DockerRuntime:
                 raise RuntimeUnavailable("Invalid orphan container identity")
             await self.remove_owned(value)
 
-    def arguments(self, profile, session_id, image, name):
+    def arguments(self, profile, session_id, image, name, *, peers=()):
         return [*self.prefix, "run", "--rm", "-i", "--pull=never", "--name", name,
                 "--runtime", self.settings.container_runtime,
                 "--label", LABEL_MANAGED + "=v1", "--label", LABEL_INSTANCE + "=" + self.instance_id,
@@ -188,15 +192,16 @@ class DockerRuntime:
                 "--ulimit", f"nofile={profile.open_files}:{profile.open_files}", "--ulimit", "core=0:0", "--workdir", "/",
                 "--tmpfs", f"/workspace:rw,noexec,nosuid,nodev,size={profile.workspace_mb}m,uid=10001,gid=10001,mode=0700",
                 "--tmpfs", f"/tmp:rw,noexec,nosuid,nodev,size={profile.temporary_mb}m,uid=10001,gid=10001,mode=0700",
+                *(["--env", "ZOJ_LSP_POOL_PROFILES=" + ",".join(peers)] if peers else []),
                 "--env", "ZOJ_LSP_PROFILE_ID=" + profile.id, "--env", "ZOJ_LSP_SESSION_ID=" + session_id,
                 "--env", "PYTHONDONTWRITEBYTECODE=1", "--env", "PYTHONUNBUFFERED=1",
                 "--env", "HOME=/tmp/home", "--env", "XDG_CACHE_HOME=/tmp/cache", "--env", "TMPDIR=/tmp",
                 "--entrypoint", "python", image, "-m", "zoj_lsp.server_entrypoint"]
 
-    async def start(self, profile, session_id, image):
+    async def start(self, profile, session_id, image, *, peers=()):
         name = "zoj-lsp-" + session_id + "-" + uuid4().hex[:12]
         try:
-            process = await asyncio.create_subprocess_exec(*self.arguments(profile, session_id, image, name),
+            process = await asyncio.create_subprocess_exec(*self.arguments(profile, session_id, image, name, peers=peers),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 env=self.environment, limit=8192)
         except OSError as error:

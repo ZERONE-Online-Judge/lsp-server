@@ -164,6 +164,7 @@ def test_replay_is_rejected_after_disconnect_without_allocating_a_second_engine(
     with TestClient(app) as client:
         with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as websocket:
             assert auth(websocket, signed)["type"] == "ready"
+        wait_for_confirmed_cleanup(client, app.state.runtime.engines[0])
         with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as websocket:
             assert auth(websocket, signed) == {"type": "unavailable", "reason": "ticket_reused"}
         assert len(app.state.runtime.engines) == 1
@@ -500,3 +501,112 @@ def test_warmup_cancellation_closes_unready_analyzer(tmp_path):
         assert client.get("/health").json()["warm"]["ready"] == {}
         assert app.state.runtime.engines
     assert all(e.closed for e in app.state.runtime.engines)
+
+
+def engine_settings(tmp_path, keys, **options):
+    from zoj_lsp.profiles import REGISTRY
+    conf = settings(tmp_path, **options)
+    conf.manifest_path.write_text(json.dumps({
+        "schemaVersion": 1, "catalogDigest": CATALOG_DIGEST, "profiles": {
+            key: {"qualified": True, "engine": REGISTRY[key].engine, "image": "sha256:" + "a" * 64,
+                  "configurationDigest": configuration_digest(key), "qualificationReportSha256": "b" * 64}
+            for key in keys}}))
+    return conf
+
+
+class PoolRuntime(FakeRuntime):
+    async def start(self, profile, sid, image, *, peers=()):
+        from zoj_lsp.warmup import PROBES
+
+        class Engine(FakeEngine):
+            alive = True
+
+            async def send(self, message):
+                await super().send(message)
+                if message.get("method") == "textDocument/completion":
+                    await self.queue.put({"jsonrpc": "2.0", "id": message["id"],
+                                          "result": [{"label": PROBES[profile.language_id][1]}]})
+
+        engine = Engine()
+        engine.seed, engine.peers = profile.id, peers
+        self.engines.append(engine)
+        return engine
+
+
+@pytest.mark.parametrize("family,seed,target,language", [
+    ("clangd", "cpp17", "c99", "c"),
+    ("clangd", "cpp17", "cpp23", "cpp"),
+    ("pyright", "python313", "pypy3", "python"),
+])
+def test_engine_handoff_uses_target_workspace_and_fresh_refill(tmp_path, family, seed, target, language):
+    conf = engine_settings(tmp_path, (seed, target), warm_engines={family: 1}, max_warm_memory_mb=1024)
+    app = create_app(conf, runtime_factory=PoolRuntime, wall_clock=lambda: NOW)
+    with TestClient(app) as client:
+        wait_warm(client, lambda w: w["ready"] == {seed: 1})
+        first = app.state.runtime.engines[0]
+        assert first.seed == seed and set(first.peers) == {seed, target}
+        roots = {f["name"]: f["uri"] for f in first.sent[0]["params"]["workspaceFolders"]}
+        assert roots[seed] != roots[target]
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as ws:
+            sid = uuid4().hex
+            response = auth(ws, token(sid=sid, profile=target))
+            uri = response["documentUri"]
+            assert sid in uri and response["profileId"] == target
+            ws.send_json({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+            assert ws.receive_json()["id"] == 1
+            ws.send_json({"jsonrpc": "2.0", "method": "initialized"})
+            ws.send_json({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                "textDocument": {"uri": uri, "version": 1, "languageId": language, "text": "privateValue"}}})
+            assert ws.receive_json()["params"] == {"uri": uri, "version": 1, "diagnostics": []}
+            assert first.sent[-1]["params"]["textDocument"]["uri"].startswith(roots[target] + "/")
+            h = wait_warm(client, lambda w: w["ready"] == {target: 1})
+            assert h["warm"]["engineHits"] == {family: 1}
+            assert "privateValue" not in json.dumps(app.state.runtime.engines[1].sent)
+        wait_for_confirmed_cleanup(client, first)
+    assert all(e.closed for e in app.state.runtime.engines)
+
+
+def test_sdk_switch_replaces_idle_slot_without_lending_wrong_jdk(tmp_path):
+    conf = engine_settings(tmp_path, ("java21", "java8"), warm_engines={"jdtls": 1}, max_warm_memory_mb=1536)
+    app = create_app(conf, runtime_factory=PoolRuntime, wall_clock=lambda: NOW)
+    with TestClient(app) as client:
+        wait_warm(client, lambda w: w["ready"] == {"java21": 1})
+        original = app.state.runtime.engines[0]
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as ws:
+            assert auth(ws, token(profile="java8"))["type"] == "ready"
+            h = wait_warm(client, lambda w: w["ready"] == {"java8": 1})
+            assert original.closed and h["warm"]["misses"] == 1
+            assert [e.seed for e in app.state.runtime.engines] == ["java21", "java8", "java8"]
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as ws:
+            assert auth(ws, token(profile="java8"))["type"] == "ready"
+            assert client.get("/health").json()["warm"]["hits"] == 1
+
+
+def test_engine_pool_rejects_incompatible_limits_and_manifests(tmp_path):
+    with pytest.raises(ValueError, match="either"):
+        settings(tmp_path, warm_profiles={"cpp17": 1}, warm_engines={"clangd": 1})
+    with pytest.raises(ValueError, match="qualified"):
+        create_app(settings(tmp_path, warm_engines={"pyright": 1}, max_warm_memory_mb=512))
+    with pytest.raises(ValueError, match="reserve"):
+        create_app(settings(tmp_path, warm_engines={"clangd": 2}, max_warm_memory_mb=1024))
+    conf = engine_settings(tmp_path, ("cpp17", "cpp23"), warm_engines={"clangd": 1}, max_warm_memory_mb=1024)
+    data = json.loads(conf.manifest_path.read_text())
+    data["profiles"]["cpp23"]["image"] = "sha256:" + "c" * 64
+    conf.manifest_path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="identical"):
+        create_app(conf)
+
+
+def test_java_extra_slot_follows_demand_without_evicting_only_jdk():
+    from types import SimpleNamespace
+    from zoj_lsp.warmup import WarmPool
+    keys = ("java8", "java17", "java21", "java25")
+    pool = WarmPool(Settings.model_construct(enabled=True, warm_engines={"jdtls": 5}, max_warm_memory_mb=7680),
+                    {key: {"image": "same"} for key in keys})
+    for slot in pool.slots:
+        if slot.profile_id != "java8":
+            slot.ready = (SimpleNamespace(alive=True), None, None)
+    assert pool.take("java8", uuid4().hex) is None
+    assert [s.profile_id for s in pool.slots if s.replacement] == ["java21"]
+    assert pool.take("java8", uuid4().hex) is None
+    assert [s.replacement for s in pool.slots if s.replacement] == ["java8"]
