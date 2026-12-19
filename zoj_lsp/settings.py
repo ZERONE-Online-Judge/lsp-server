@@ -12,6 +12,7 @@ class Settings(BaseSettings):
 
     enabled: bool = False
     env: Literal["development", "production"] = "development"
+    monitor_secret: SecretStr | None = None
     issuer_keys: dict[str, SecretStr] = Field(default_factory=dict)
     issuer_origins: dict[str, str] = Field(default_factory=dict)
     manifest_path: Path = Path("/etc/zoj-lsp/qualified-profiles.json")
@@ -48,6 +49,10 @@ class Settings(BaseSettings):
         keys = [value.get_secret_value() for value in self.issuer_keys.values()]
         if any(len(value.encode()) < 32 for value in keys) or len(set(keys)) != len(keys):
             raise ValueError("Each LSP issuer requires its own secret of at least 32 bytes")
+        if self.monitor_secret is not None:
+            secret = self.monitor_secret.get_secret_value()
+            if len(secret) < 32 or not secret.isascii() or secret in keys:
+                raise ValueError("Use a dedicated monitoring secret of at least 32 ASCII characters")
         for value in self.issuer_origins.values():
             if normalized_origin(value) != value:
                 raise ValueError("LSP issuer origins must use their exact canonical origin")

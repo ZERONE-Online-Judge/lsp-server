@@ -153,6 +153,7 @@ def test_dead_analyzer_reports_service_failure_and_releases_only_confirmed_reser
         else:
             assert set(app.state.admission.sessions) == {sid}
             assert app.state.admission.retained_after_cleanup_failure == {sid}
+            assert app.state.admission.sessions[sid].state == "cleanup_pending"
             with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as websocket:
                 assert auth(websocket, token())["reason"] == "capacity"
             assert len(app.state.runtime.engines) == 1
@@ -667,3 +668,46 @@ def test_combined_budget_rejects_cold_spawn_when_retirement_unconfirmed(tmp_path
             assert auth(ws, token())["reason"] == "analysis_unavailable"
         wait_warm(client, lambda w: w["reservedMiB"] == 1536 and w["cleanupPending"] == 1)
         assert len(app.state.runtime.engines) == 1
+
+
+def test_admin_snapshot_is_private_and_tracks_lifetime_without_credentials(tmp_path):
+    secret = "independent-read-key-" + "y" * 32
+    clock = [10.0]
+    app = create_app(settings(tmp_path, monitor_secret=secret), runtime_factory=FakeRuntime,
+                     wall_clock=lambda: NOW, monotonic_clock=lambda: clock[0])
+    path = "/api/internal/admin/lsp"
+    headers = {"Authorization": "Bearer " + secret}
+    with TestClient(app) as client:
+        assert client.get(path).status_code == 403
+        assert client.get(path, headers={"Authorization": "Bearer " + SECRET}).status_code == 403
+        sid = uuid4().hex
+        with client.websocket_connect("/lsp/ws", headers={"Origin": ORIGIN}) as ws:
+            ready = auth(ws, token(sid=sid))
+            assert ready["type"] == "ready"
+            clock[0] += 8
+            response = client.get(path, headers=headers)
+            assert response.headers["cache-control"] == "private, no-store"
+            for value in (sid, "account-a", "problem-1", SECRET, secret, "file:///"):
+                assert value not in response.text
+            info = response.json()["data"]
+            row, = info["sessions"]
+            assert row == {"id": row["id"], "state": "active", "memory_mib": 1024, "warm": False,
+                           "age_seconds": 8, "idle_seconds": 8, "engine": "clangd", "profile": "cpp17",
+                           "service": "contest"}
+            assert info["engines"][0]["target"] == 0
+            ws.send_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            assert ws.receive_json()["id"] == 1
+            ws.send_json({"jsonrpc": "2.0", "method": "initialized"})
+            ws.send_json({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                "textDocument": {"uri": ready["documentUri"], "version": 1, "languageId": "cpp", "text": "int foo;"}}})
+            ws.receive_json()
+            clock[0] += 1
+            updated, = client.get(path, headers=headers).json()["data"]["sessions"]
+            assert updated["age_seconds"] == 9 and updated["idle_seconds"] == 1 and updated["id"] == row["id"]
+            assert "sessions" not in client.get("/health").json()
+        wait_for_confirmed_cleanup(client, app.state.runtime.engines[0])
+        assert client.get(path, headers=headers).json()["data"]["sessions"] == []
+    with TestClient(create_app(settings(tmp_path), runtime_factory=FakeRuntime)) as client:
+        assert client.get(path, headers=headers).status_code == 403
+    with pytest.raises(ValueError):
+        settings(tmp_path, monitor_secret=SECRET)

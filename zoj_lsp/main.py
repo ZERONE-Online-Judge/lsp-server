@@ -1,14 +1,16 @@
 """One-process admission, ticket leases and a bounded LSP WebSocket gateway."""
 import asyncio
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import fcntl
 import os
+from secrets import compare_digest, token_hex
 from pathlib import Path
 import time
 from uuid import uuid4
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from zoj_judge_formats.catalog import CATALOG_DIGEST
@@ -32,6 +34,11 @@ class Lease:
     claims: object
     memory_mb: int
     authorized_until: int
+    display_id: str = field(default_factory=lambda: token_hex(6))
+    state: str = "starting"
+    started: float | None = None
+    last_activity: float | None = None
+    warm: bool = False
 
 
 class Admission:
@@ -87,6 +94,7 @@ class Admission:
                 self.sessions.pop(lease.claims.session_id, None)
             else:
                 # An unconfirmed Docker cleanup still owns its reservation.
+                lease.state = "cleanup_pending"
                 self.retained_after_cleanup_failure.add(lease.claims.session_id)
 
 
@@ -216,6 +224,42 @@ def create_app(settings=None, *, runtime_factory=None, wall_clock=time.time, mon
                 "cleanupPending": len(admission.retained_after_cleanup_failure) + sum(s.blocked for s in warm.slots),
                 **({"warm": warm.status()} if warm.slots else {})}
 
+    @app.get("/api/internal/admin/lsp", include_in_schema=False)
+    async def monitor(request: Request):
+        key = settings.monitor_secret
+        if not key or not compare_digest(request.headers.get("authorization", "").encode(),
+                                         ("Bearer " + key.get_secret_value()).encode()):
+            raise HTTPException(403)
+        # Read the entire snapshot on the event loop without yielding. Never
+        # serialize a lease, ticket, document URI, account or real session ID.
+        current = monotonic_clock()
+        pool = warm.status()
+        sessions = [{
+            "id": lease.display_id, "service": lease.claims.iss, "profile": lease.claims.profile_id,
+            "engine": REGISTRY[lease.claims.profile_id].engine, "state": lease.state,
+            "memory_mib": lease.memory_mb, "warm": lease.warm,
+            "age_seconds": int(current - lease.started) if lease.started is not None else None,
+            "idle_seconds": int(current - lease.last_activity) if lease.last_activity is not None else None,
+        } for lease in admission.sessions.values()]
+        engines = []
+        for engine in sorted({REGISTRY[key].engine for key in manifest}):
+            slots = [slot for slot in warm.slots if REGISTRY[slot.profile_id].engine == engine]
+            engines.append({
+                "engine": engine, "target": len(slots), "ready": pool["engineReady"].get(engine, 0),
+                "reserved_mib": sum(slot.memory_mb for slot in slots),
+                "cleanup_pending": sum(slot.blocked for slot in slots),
+                "hits": pool["engineHits"].get(engine, 0), "misses": pool["engineMisses"].get(engine, 0),
+            })
+        return JSONResponse({"data": {
+            "enabled": settings.enabled and app.state.available,
+            "session_limit": settings.max_sessions, "account_limit": settings.max_account_sessions,
+            "active_limit_mib": settings.max_reserved_memory_mb,
+            "combined_limit_mib": settings.combined_memory_mb,
+            "idle_limit_seconds": settings.idle_seconds, "session_limit_seconds": settings.max_session_seconds,
+            "warm_failures": warm.failures, "retirements": warm.retirements,
+            "sessions": sessions, "engines": engines,
+        }}, headers={"Cache-Control": "private, no-store"})
+
     @app.get("/lsp/capabilities")
     async def capabilities():
         return {"schemaVersion": 1, "enabled": settings.enabled and app.state.available,
@@ -261,6 +305,7 @@ def create_app(settings=None, *, runtime_factory=None, wall_clock=time.time, mon
             pending_auth.discard(websocket)
             profile = REGISTRY[claims.profile_id]
             prepared = warm.take(profile.id, claims.session_id)
+            lease.warm = prepared is not None
             if prepared is None:
                 # Admission has already charged this lease. Wait until any
                 # idle containers displaced by it are confirmed removed.
@@ -273,7 +318,8 @@ def create_app(settings=None, *, runtime_factory=None, wall_clock=time.time, mon
                 engine, policy = prepared
             engines.add(engine)
             now = monotonic_clock()
-            activity = [now]
+            lease.state = "active"
+            lease.started = lease.last_activity = now
             limiter = RateLimit(settings)
             await send({"type": "ready", "sessionId": claims.session_id, "documentUri": policy.document.uri,
                         "profileId": claims.profile_id, "limits": {"maxDocumentBytes": MAX_DOCUMENT_BYTES,
@@ -293,7 +339,7 @@ def create_app(settings=None, *, runtime_factory=None, wall_clock=time.time, mon
                         continue
                     forwarded, reply = policy.from_client(message, monotonic_clock())
                     if message.get("method") in FEATURES | {"textDocument/didOpen", "textDocument/didChange", "textDocument/didClose"}:
-                        activity[0] = monotonic_clock()
+                        lease.last_activity = monotonic_clock()
                     if reply is not None:
                         await send(reply)
                     if forwarded is not None:
@@ -318,7 +364,7 @@ def create_app(settings=None, *, runtime_factory=None, wall_clock=time.time, mon
                     current = monotonic_clock()
                     if current - now >= settings.max_session_seconds:
                         raise AdmissionError("session_expired")
-                    if current - activity[0] >= settings.idle_seconds:
+                    if current - lease.last_activity >= settings.idle_seconds:
                         raise AdmissionError("idle")
                     replies, forwards = policy.expire(current)
                     for item in forwards:
@@ -341,6 +387,8 @@ def create_app(settings=None, *, runtime_factory=None, wall_clock=time.time, mon
         except (RuntimeUnavailable, asyncio.TimeoutError, OSError, RuntimeError):
             await unavailable("analysis_unavailable", 1011)
         finally:
+            if lease is not None:
+                lease.state = "closing"
             for task in tasks:
                 task.cancel()
             if tasks:
